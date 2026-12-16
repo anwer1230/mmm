@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, Check, Download, Loader2, Monitor, Smartphone } from 'lucide-react';
 import type { Quality } from '../types';
+import { apiFetch } from '../utils/apiClient';
 
 interface DownloadQualityPickerProps {
   itemId: string;
@@ -26,7 +27,7 @@ export function DownloadQualityPicker({
 
     try {
       const endpoint = `/api/download/${encodeURIComponent(itemId)}?quality=${quality}`;
-      const response = await fetch(endpoint);
+      const response = await apiFetch(endpoint);
 
       const contentType = response.headers.get('content-type') ?? '';
       if (!response.ok || contentType.includes('application/json')) {

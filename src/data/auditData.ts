@@ -49,6 +49,12 @@ export const REQUIREMENTS_MATRIX: RequirementRow[] = [
     originalNote: 'المطابقة الحرفية لـ ar أو sub كانت تُصنّف كلمات مثل car أو subscribe خطأً كمترجمة.',
     currentNote: 'مُفعّل افتراضياً وقابل للتبديل (/translated وزر مباشر)، مع مطابقة حدود الكلمات للرموز الإنجليزية وفحص الترجمات المدمجة والوصف.',
   },
+  {
+    requirement: 'وضع الخصوصية، توجيه البروكسي، وقراءة الإعدادات من ملف .env',
+    originalStatus: 'fail',
+    originalNote: 'لم يتضمن الكود وسيطاً للصور أو MP4 أو دعماً لبروكسي خارجي أو قائمة مستخدمين مسموحين أو تحميل .env تلقائياً.',
+    currentNote: 'يمرّر البحث والصور المصغّرة وبث MP4/HLS والتحميل عبر وسيط الخادم مع دعم HTTP/HTTPS/SOCKS4/5/5h وتبديل تلقائي عند التعطل، وحماية قائمة تيليجرام ورمز دخول اختياري، وقراءة .env تلقائياً دون أي أسرار ثابتة في الكود.',
+  },
 ];
 
 export const AUDIT_FINDINGS: AuditFinding[] = [
@@ -192,10 +198,12 @@ export const AUDIT_FINDINGS: AuditFinding[] = [
 ];
 
 export const FIXED_REQUIREMENTS_TXT = `python-telegram-bot==21.6
+python-dotenv==1.0.1
 yt-dlp>=2025.1.15
 flask==3.1.0
 waitress==3.0.2
 requests==2.32.3
+PySocks==1.7.1
 beautifulsoup4==4.12.3
 duckduckgo-search>=7.0.0
 `;

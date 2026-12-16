@@ -59,6 +59,7 @@ export interface PublicVideoItem {
   url: string;
   streamUrl?: string;
   proxyStreamUrl?: string;
+  proxyThumbnailUrl?: string;
   thumbnail?: string;
   durationSec?: number;
   uploader?: string;
@@ -120,5 +121,24 @@ export interface BotRuntimeStatus {
     cachedPlaylists: number;
     activeDownloads: number;
     maxConcurrentDownloads: number;
+  };
+  privacy: {
+    privacyModeDefault: boolean;
+    allowDirectFallback: boolean;
+    envFileLoaded: boolean;
+    proxyConfigured: boolean;
+    proxyCount: number;
+    proxyProtocols: string[];
+    activeProxyLabel: string | null;
+    healthyProxyCount: number;
+    accessCodeEnabled: boolean;
+    allowedTelegramCount: number;
+    lastProbe: {
+      ok: boolean;
+      checkedAt: number;
+      latencyMs: number;
+      viaProxy: boolean;
+      label: string | null;
+    } | null;
   };
 }

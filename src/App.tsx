@@ -1,11 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, Menu, X } from 'lucide-react';
+import { AccessGate } from './components/AccessGate';
 import { AuditView } from './components/AuditView';
 import { BotSetupView } from './components/BotSetupView';
 import { BrowserWorkspace } from './components/BrowserWorkspace';
 import { FixedCodeView } from './components/FixedCodeView';
 import { WatchMiniApp } from './components/WatchMiniApp';
-import type { NavTab } from './types';
+import type { AuthStatus, NavTab } from './types';
+import { setSessionToken, subscribeUnauthorized } from './utils/apiClient';
+
+const PRIVACY_PREF_KEY = 'anwer_media_privacy_mode_v1';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: 'browser', label: 'المتصفح والمشغل' },
@@ -14,13 +18,130 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: 'setup', label: 'إعداد البوت' },
 ];
 
+function readSavedPrivacyPref(): boolean | null {
+  try {
+    const raw = localStorage.getItem(PRIVACY_PREF_KEY);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const isWatchRoute = window.location.pathname === '/watch';
   const [activeTab, setActiveTab] = useState<NavTab>('browser');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const [authReady, setAuthReady] = useState(false);
+  const [requiresAuth, setRequiresAuth] = useState(false);
+  const [authenticated, setAuthenticated] = useState(true);
+  const [checkingTelegram, setCheckingTelegram] = useState(false);
+
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() => readSavedPrivacyPref() ?? true);
+  const [allowDirectFallback, setAllowDirectFallback] = useState(false);
+  const [proxyConfigured, setProxyConfigured] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = subscribeUnauthorized(() => {
+      setRequiresAuth(true);
+      setAuthenticated(false);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrapAuth = async () => {
+      try {
+        const res = await fetch('/api/auth/status');
+        const data = (await res.json().catch(() => null)) as AuthStatus | null;
+        if (cancelled) return;
+
+        if (res.ok && data) {
+          setRequiresAuth(Boolean(data.requiresAuth));
+          setAllowDirectFallback(Boolean(data.privacy?.allowDirectFallback));
+          setProxyConfigured(Boolean(data.privacy?.proxyConfigured));
+          if (readSavedPrivacyPref() === null && typeof data.privacy?.defaultEnabled === 'boolean') {
+            setPrivacyMode(data.privacy.defaultEnabled);
+          }
+
+          if (data.requiresAuth && !data.authenticated) {
+            setAuthenticated(false);
+            const initData = window.Telegram?.WebApp?.initData?.trim();
+            if (initData) {
+              setCheckingTelegram(true);
+              setAuthReady(true);
+              try {
+                const tgRes = await fetch('/api/auth/telegram', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ initData }),
+                });
+                const tgData = (await tgRes.json().catch(() => null)) as { token?: string } | null;
+                if (!cancelled && tgRes.ok && tgData?.token) {
+                  setSessionToken(tgData.token);
+                  setAuthenticated(true);
+                }
+              } catch {
+                // Fall back to access code form
+              } finally {
+                if (!cancelled) setCheckingTelegram(false);
+              }
+              return;
+            }
+          } else {
+            setAuthenticated(true);
+          }
+        }
+      } catch {
+        // Keep shell responsive; protected calls will still trigger 401 gate if locked
+      } finally {
+        if (!cancelled) setAuthReady(true);
+      }
+    };
+
+    void bootstrapAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const togglePrivacyMode = () => {
+    setPrivacyMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(PRIVACY_PREF_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  if (!authReady) {
+    return <div className={isWatchRoute ? 'min-h-screen bg-[#0B0F14]' : 'min-h-screen bg-slate-50'} />;
+  }
+
+  if (requiresAuth && !authenticated) {
+    return (
+      <AccessGate
+        dark={isWatchRoute}
+        checkingTelegram={checkingTelegram}
+        onAuthenticated={() => setAuthenticated(true)}
+      />
+    );
+  }
+
   if (isWatchRoute) {
-    return <WatchMiniApp />;
+    return (
+      <WatchMiniApp
+        privacyMode={privacyMode}
+        allowDirectFallback={allowDirectFallback}
+      />
+    );
   }
 
   const selectTab = (tab: NavTab) => {
@@ -133,7 +254,14 @@ export default function App() {
       </header>
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
-        {activeTab === 'browser' && <BrowserWorkspace />}
+        {activeTab === 'browser' && (
+          <BrowserWorkspace
+            privacyMode={privacyMode}
+            allowDirectFallback={allowDirectFallback}
+            proxyConfigured={proxyConfigured}
+            onTogglePrivacyMode={togglePrivacyMode}
+          />
+        )}
         {activeTab === 'audit' && <AuditView />}
         {activeTab === 'code' && <FixedCodeView />}
         {activeTab === 'setup' && <BotSetupView />}

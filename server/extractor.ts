@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as cheerio from 'cheerio';
 import { mediaCache, toPublicVideoItem } from './cache.ts';
+import { getActiveYtDlpProxyUrl, redactSecretsInText } from './proxy.ts';
 import {
   isTranslatedEntry,
   isTranslatedText,
@@ -138,7 +139,7 @@ function runCommand(
       resolve({
         code,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        stderr: redactSecretsInText(Buffer.concat(stderrChunks).toString('utf8')),
         timedOut,
       });
     };
@@ -587,6 +588,10 @@ export async function runYtDlpExtract(safeUrl: string, flatPlaylist: boolean): P
     '--user-agent',
     DEFAULT_USER_AGENT,
   ];
+  const activeProxy = getActiveYtDlpProxyUrl();
+  if (activeProxy) {
+    args.push('--proxy', activeProxy);
+  }
   if (flatPlaylist) {
     args.push('--flat-playlist', '--playlist-end', String(MAX_PLAYLIST_ITEMS));
   } else {
@@ -631,9 +636,12 @@ export async function runYtDlpSearch(targetQuery: string): Promise<YtSearchRawIt
     '10',
     '--user-agent',
     DEFAULT_USER_AGENT,
-    '--',
-    targetQuery,
   ];
+  const activeProxy = getActiveYtDlpProxyUrl();
+  if (activeProxy) {
+    args.push('--proxy', activeProxy);
+  }
+  args.push('--', targetQuery);
   const res = await runCommand(engines.ytdlpCmd, args, 15_000, 8 * 1024 * 1024);
   if (res.code !== 0 || !res.stdout.trim()) return [];
   try {
@@ -1267,6 +1275,10 @@ export async function downloadItemFile(
       } catch {
         // Ignore unsafe referer
       }
+    }
+    const activeProxy = getActiveYtDlpProxyUrl();
+    if (activeProxy) {
+      args.push('--proxy', activeProxy);
     }
     args.push('--', safeUrl);
 

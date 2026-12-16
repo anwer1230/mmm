@@ -3,8 +3,38 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
+import { fetch as undiciFetch } from 'undici';
+import { getProxyAllowUnresolvedDns } from './config.ts';
+import {
+  getActiveProxy,
+  getProxyPoolCount,
+  hasOutboundProxyConfigured,
+  markProxyFailure,
+  markProxySuccess,
+  redactSecretsInText,
+} from './proxy.ts';
 
-const RUNTIME_HMAC_KEY = crypto.randomBytes(32);
+const configuredSessionSecret = process.env.SESSION_SECRET?.trim();
+const RUNTIME_HMAC_KEY =
+  configuredSessionSecret && configuredSessionSecret.length >= 16
+    ? crypto.createHash('sha256').update(configuredSessionSecret).digest()
+    : crypto.randomBytes(32);
+
+export type ProxyTokenScope = 'hls' | 'thumb' | 'media';
+
+const STRIPPED_OUTBOUND_HEADERS = new Set([
+  'cookie',
+  'authorization',
+  'proxy-authorization',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'forwarded',
+  'x-real-ip',
+  'cf-connecting-ip',
+  'true-client-ip',
+  'host',
+]);
 
 export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -190,9 +220,12 @@ export async function assertSafePublicUrl(raw: string): Promise<URL> {
   try {
     records = await dns.lookup(hostname, { all: true, verbatim: true });
   } catch {
-    // In proxied environments, local DNS may not resolve external hosts even when HTTPS_PROXY is configured.
-    // If an explicit outbound proxy is configured and hostname passed lexical checks, allow fetch to go through the proxy.
-    if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy) {
+    // Only bypass failed local DNS resolution when explicitly opted in via PROXY_ALLOW_UNRESOLVED_DNS=true
+    // AND an outbound proxy (e.g. socks5h) is active. Private IP literals & blocked hostnames remain rejected above.
+    const hasProxy =
+      hasOutboundProxyConfigured() ||
+      Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy);
+    if (getProxyAllowUnresolvedDns() && hasProxy) {
       return parsed;
     }
     throw new UrlValidationError('تعذر العثور على اسم النطاق المطلوب. تأكد من صحة الرابط.', 502);
@@ -217,55 +250,130 @@ export interface SafeFetchOptions {
   signal?: AbortSignal;
 }
 
+function sanitizeOutboundHeaders(extra?: Record<string, string>): Record<string, string> {
+  const clean: Record<string, string> = {
+    'User-Agent': DEFAULT_USER_AGENT,
+    'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
+  };
+  if (!extra) return clean;
+  for (const [key, value] of Object.entries(extra)) {
+    const lower = key.toLowerCase().trim();
+    if (!lower || STRIPPED_OUTBOUND_HEADERS.has(lower)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
 export async function safeFetch(
   rawUrl: string,
   options: SafeFetchOptions = {}
-): Promise<{ response: globalThis.Response; finalUrl: string }> {
+): Promise<{ response: globalThis.Response; finalUrl: string; viaProxy: boolean; proxyLabel: string | null }> {
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 12_000;
   let currentUrl = (await assertSafePublicUrl(rawUrl)).toString();
+  const outboundHeaders = sanitizeOutboundHeaders(options.headers);
+  let lastViaProxy = false;
+  let lastProxyLabel: string | null = null;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = () => controller.abort();
-    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const maxAttempts = Math.min(3, Math.max(1, getProxyPoolCount()));
+    const triedProxyIds = new Set<number>();
+    let response: globalThis.Response | null = null;
+    let lastError: unknown = null;
 
-    try {
-      const response = await fetch(currentUrl, {
-        method: options.method ?? 'GET',
-        headers: {
-          'User-Agent': DEFAULT_USER_AGENT,
-          'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
-          ...(options.headers ?? {}),
-        },
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const proxy = getActiveProxy(triedProxyIds);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onExternalAbort = () => controller.abort();
+      options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) {
-          return { response, finalUrl: currentUrl };
+      try {
+        const res = await undiciFetch(currentUrl, {
+          method: options.method ?? 'GET',
+          headers: outboundHeaders,
+          redirect: 'manual',
+          signal: controller.signal,
+          ...(proxy ? { dispatcher: proxy.dispatcher } : {}),
+        });
+        if (proxy) {
+          markProxySuccess(proxy);
+          lastViaProxy = true;
+          lastProxyLabel = proxy.label;
+        } else {
+          lastViaProxy = false;
+          lastProxyLabel = null;
         }
-        // Cancel unused redirect body
-        await response.body?.cancel().catch(() => undefined);
-        if (hop === maxRedirects) {
-          throw new UrlValidationError('عدد إعادة التوجيه في الرابط كبير جداً.', 502);
+        response = res as unknown as globalThis.Response;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (proxy) {
+          triedProxyIds.add(proxy.id);
+          markProxyFailure(proxy);
         }
-        const nextUrl = new URL(location, currentUrl).toString();
-        currentUrl = (await assertSafePublicUrl(nextUrl)).toString();
-        continue;
+        if (options.signal?.aborted) break;
+      } finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onExternalAbort);
       }
-
-      return { response, finalUrl: currentUrl };
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onExternalAbort);
     }
+
+    if (!response) {
+      const safeMsg = redactSecretsInText(lastError instanceof Error ? lastError.message : 'Network error');
+      if (hasOutboundProxyConfigured()) {
+        console.warn(`[proxy] outbound fetch failed (${safeMsg})`);
+      }
+      throw new UrlValidationError('تعذر الاتصال بالمصدر المطلوب عبر الشبكة.', 502);
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        return { response, finalUrl: currentUrl, viaProxy: lastViaProxy, proxyLabel: lastProxyLabel };
+      }
+      await response.body?.cancel().catch(() => undefined);
+      if (hop === maxRedirects) {
+        throw new UrlValidationError('عدد إعادة التوجيه في الرابط كبير جداً.', 502);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      currentUrl = (await assertSafePublicUrl(nextUrl)).toString();
+      continue;
+    }
+
+    return { response, finalUrl: currentUrl, viaProxy: lastViaProxy, proxyLabel: lastProxyLabel };
   }
 
   throw new UrlValidationError('تعذر تتبع الرابط بعد عدة إعادة توجيه.', 502);
+}
+
+export async function readLimitedBuffer(response: globalThis.Response, maxBytes = 5_000_000): Promise<Buffer | null> {
+  const contentLength = response.headers.get('content-length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  }
+  return Buffer.concat(chunks, total);
 }
 
 export async function readLimitedText(response: globalThis.Response, maxBytes = 2_000_000): Promise<string> {
@@ -309,24 +417,33 @@ export async function readLimitedText(response: globalThis.Response, maxBytes = 
   return new TextDecoder('utf-8', { fatal: false }).decode(combined);
 }
 
-export function signProxyToken(targetUrl: string, referer = '', ttlMs = 30 * 60 * 1000): string {
+export function signProxyToken(
+  targetUrl: string,
+  referer = '',
+  ttlMs = 30 * 60 * 1000,
+  scope: ProxyTokenScope = 'hls'
+): string {
   const payload = JSON.stringify({
     u: targetUrl,
     r: referer,
+    s: scope,
     e: Date.now() + ttlMs,
   });
   const encoded = Buffer.from(payload, 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(`proxy:${encoded}`).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
-export function verifyProxyToken(token: string): { url: string; referer: string } | null {
+export function verifyProxyToken(
+  token: string,
+  expectedScope: ProxyTokenScope = 'hls'
+): { url: string; referer: string; scope: ProxyTokenScope } | null {
   if (!token || token.length > 8192) return null;
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0 || dotIdx === token.length - 1) return null;
   const encoded = token.slice(0, dotIdx);
   const sig = token.slice(dotIdx + 1);
-  const expected = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(encoded).digest('base64url');
+  const expected = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(`proxy:${encoded}`).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
@@ -336,14 +453,112 @@ export function verifyProxyToken(token: string): { url: string; referer: string 
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
       u?: unknown;
       r?: unknown;
+      s?: unknown;
       e?: unknown;
     };
-    if (typeof parsed.u !== 'string' || typeof parsed.e !== 'number' || parsed.e < Date.now()) {
+    const scope = parsed.s === 'hls' || parsed.s === 'thumb' || parsed.s === 'media' ? parsed.s : null;
+    if (typeof parsed.u !== 'string' || typeof parsed.e !== 'number' || parsed.e < Date.now() || scope !== expectedScope) {
       return null;
     }
     return {
       url: parsed.u,
       referer: typeof parsed.r === 'string' ? parsed.r : '',
+      scope,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface SessionPayload {
+  role: 'owner' | 'telegram';
+  userId?: number;
+}
+
+export function signSessionToken(subject: SessionPayload, ttlMs = 12 * 60 * 60 * 1000): string {
+  const payload = JSON.stringify({
+    role: subject.role,
+    ...(subject.userId ? { userId: subject.userId } : {}),
+    exp: Date.now() + ttlMs,
+  });
+  const encoded = Buffer.from(payload, 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(`sess:${encoded}`).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(token: string): SessionPayload | null {
+  if (!token || token.length > 2048) return null;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === token.length - 1) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  const expected = crypto.createHmac('sha256', RUNTIME_HMAC_KEY).update(`sess:${encoded}`).digest('base64url');
+  if (!timingSafeEqualStr(sig, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      role?: unknown;
+      userId?: unknown;
+      exp?: unknown;
+    };
+    if (
+      (parsed.role !== 'owner' && parsed.role !== 'telegram') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now()
+    ) {
+      return null;
+    }
+    return {
+      role: parsed.role,
+      userId: typeof parsed.userId === 'number' ? parsed.userId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function verifyAccessCode(candidate: string, configured: string): boolean {
+  const hashA = crypto.createHash('sha256').update(candidate).digest();
+  const hashB = crypto.createHash('sha256').update(configured).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+/**
+ * Verify Telegram WebApp initData signature per https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
+ */
+export function verifyTelegramInitData(
+  initData: string,
+  botToken: string,
+  maxAgeSeconds = 24 * 60 * 60
+): { userId: number; username?: string } | null {
+  if (!initData || !botToken || initData.length > 8192) return null;
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get('hash');
+    if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) return null;
+    const authDate = Number.parseInt(params.get('auth_date') || '', 10);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(authDate) || authDate > nowSec + 120 || nowSec - authDate > maxAgeSeconds) {
+      return null;
+    }
+
+    const pairs: string[] = [];
+    for (const [k, v] of params.entries()) {
+      if (k !== 'hash') pairs.push(`${k}=${v}`);
+    }
+    pairs.sort();
+    const dataCheckString = pairs.join('\n');
+
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const computedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+    if (!timingSafeEqualStr(computedHash.toLowerCase(), hash.toLowerCase())) return null;
+
+    const userRaw = params.get('user');
+    if (!userRaw) return null;
+    const user = JSON.parse(userRaw) as { id?: unknown; username?: unknown };
+    if (typeof user.id !== 'number' || !Number.isSafeInteger(user.id)) return null;
+    return {
+      userId: user.id,
+      username: typeof user.username === 'string' ? user.username : undefined,
     };
   } catch {
     return null;

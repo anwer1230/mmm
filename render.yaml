@@ -1,6 +1,6 @@
 # Render Blueprint — https://render.com/docs/blueprint-spec
 # All secret values are intentionally omitted from this file.
-# Enter TELEGRAM_BOT_TOKEN in the Render dashboard (Environment) during setup.
+# Set secret values inside the Render dashboard (Environment) during setup.
 services:
   - type: web
     name: anwer-media-bot
@@ -15,9 +15,19 @@ services:
         value: production
       - key: TELEGRAM_MODE
         value: webhook
+      - key: PRIVACY_MODE_DEFAULT
+        value: "true"
+      - key: ALLOW_DIRECT_FALLBACK
+        value: "false"
+      - key: PROXY_ALLOW_UNRESOLVED_DNS
+        value: "false"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
-      # Optional: only set PUBLIC_BASE_URL if you attach a custom domain.
-      # Render automatically supplies RENDER_EXTERNAL_URL for webhook and Mini App links.
+      # Optional secrets — add these in Render -> Environment when needed:
+      # - OUTBOUND_PROXY_URL       (e.g. socks5h://user:pass@proxy-host:1080)
+      # - OUTBOUND_PROXIES_JSON    (JSON array of backup proxies for failover)
+      # - ALLOWED_TELEGRAM_IDS     (comma-separated numeric Telegram user IDs)
+      # - APP_ACCESS_CODE          (passcode to lock the web UI & /api/* routes)
+      # - PUBLIC_BASE_URL          (only if you attach a custom domain; defaults to RENDER_EXTERNAL_URL)

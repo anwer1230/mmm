@@ -11,6 +11,7 @@ import {
   Play,
 } from 'lucide-react';
 import type { ExtractResponse, PublicVideoItem, SearchMeta } from '../types';
+import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
 import { formatDuration, isSafeHttpUrl, mediaKindLabel } from '../utils/format';
 import { DownloadQualityPicker } from './DownloadQualityPicker';
 import { MediaPlayer } from './MediaPlayer';
@@ -29,10 +30,18 @@ interface PlaylistPayload {
 
 const MINI_PAGE_SIZE = 10;
 
-export function WatchMiniApp() {
+interface WatchMiniAppProps {
+  privacyMode: boolean;
+  allowDirectFallback: boolean;
+}
+
+export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppProps) {
   const [params, setParams] = useState(() => new URLSearchParams(window.location.search));
   const itemId = params.get('id');
   const listId = params.get('list');
+  const privacyParam = params.get('privacy');
+  const effectivePrivacy =
+    privacyParam === '0' ? false : privacyParam === '1' ? true : privacyMode;
 
   const [item, setItem] = useState<PublicVideoItem | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistPayload | null>(null);
@@ -65,7 +74,7 @@ export function WatchMiniApp() {
     const load = async () => {
       try {
         if (itemId) {
-          const res = await fetch(`/api/item/${encodeURIComponent(itemId)}?resolve=1`);
+          const res = await apiFetch(`/api/item/${encodeURIComponent(itemId)}?resolve=1`);
           const data = (await res.json().catch(() => null)) as { item?: PublicVideoItem; error?: string } | null;
           if (!res.ok || !data?.item) {
             throw new Error(data?.error || 'انتهت صلاحية الجلسة، أعد إرسال الرابط للبوت.');
@@ -78,7 +87,7 @@ export function WatchMiniApp() {
         }
 
         if (listId) {
-          const res = await fetch(`/api/playlist/${encodeURIComponent(listId)}`);
+          const res = await apiFetch(`/api/playlist/${encodeURIComponent(listId)}`);
           const data = (await res.json().catch(() => null)) as { playlist?: PlaylistPayload; error?: string } | null;
           if (!res.ok || !data?.playlist) {
             throw new Error(data?.error || 'انتهت صلاحية القائمة، أعد إرسال رابط الموقع للبوت.');
@@ -119,7 +128,7 @@ export function WatchMiniApp() {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch('/api/extract', {
+        const res = await apiFetch('/api/extract', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: target.url }),
@@ -217,7 +226,13 @@ export function WatchMiniApp() {
 
         {!loading && item && (
           <div className="space-y-5">
-            <MediaPlayer item={item} autoPlay dark />
+            <MediaPlayer
+              item={item}
+              autoPlay
+              dark
+              privacyMode={effectivePrivacy}
+              allowDirectFallback={allowDirectFallback}
+            />
 
             <div className="border-t border-slate-800 pt-4">
               <h1 className="text-lg font-bold text-white break-words">{item.title}</h1>
@@ -254,7 +269,7 @@ export function WatchMiniApp() {
                   className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-5 text-sm font-medium text-slate-100 whitespace-nowrap transition-colors hover:bg-slate-800"
                 >
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                  فتح في المتصفح الخارجي
+                  {effectivePrivacy ? 'فتح خارجياً (خارج الوسيط)' : 'فتح في المتصفح الخارجي'}
                 </a>
               )}
             </div>
@@ -308,7 +323,7 @@ export function WatchMiniApp() {
                   </span>
                   <div className="w-24 shrink-0 overflow-hidden rounded">
                     <VideoThumbnail
-                      src={entry.thumbnail}
+                      src={resolveThumbnailSrc(entry, effectivePrivacy)}
                       alt={entry.title}
                       host={entry.host}
                       durationSec={entry.durationSec}

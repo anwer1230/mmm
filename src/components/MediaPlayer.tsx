@@ -1,36 +1,71 @@
 import { useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { AlertCircle, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
+import { AlertCircle, ExternalLink, Globe, Loader2, RefreshCw, Shield, ShieldAlert } from 'lucide-react';
 import type { PublicVideoItem } from '../types';
+import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
 import { isSafeHttpUrl } from '../utils/format';
 
 interface MediaPlayerProps {
   item: PublicVideoItem;
   autoPlay?: boolean;
   dark?: boolean;
+  privacyMode?: boolean;
+  allowDirectFallback?: boolean;
 }
 
 type StreamMode = 'direct' | 'proxy' | 'iframe';
 
-export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayerProps) {
+function chooseInitialMode(target: PublicVideoItem, privacyMode: boolean): StreamMode {
+  if (!target.isVideo) return 'iframe';
+  if (target.mediaKind === 'embed' && (!target.streamUrl || target.streamUrl === target.url)) {
+    return 'iframe';
+  }
+  if (
+    privacyMode ||
+    target.mediaKind === 'hls' ||
+    /\.m3u8(\?|$)/i.test(target.streamUrl || '') ||
+    /\.m3u8(\?|$)/i.test(target.url)
+  ) {
+    return 'proxy';
+  }
+  return 'direct';
+}
+
+export function MediaPlayer({
+  item,
+  autoPlay = true,
+  dark = false,
+  privacyMode = true,
+  allowDirectFallback = false,
+}: MediaPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const privacyRef = useRef(privacyMode);
+  const triedDirectAfterProxyRef = useRef(false);
+  const triedProxyAfterDirectRef = useRef(false);
+  privacyRef.current = privacyMode;
+
   const [resolvedItem, setResolvedItem] = useState<PublicVideoItem>(item);
   const [resolving, setResolving] = useState<boolean>(item.isVideo && !item.streamUrl);
-  const [streamMode, setStreamMode] = useState<StreamMode>(() => {
-    if (!item.isVideo) return 'iframe';
-    if (item.mediaKind === 'hls') return 'proxy';
-    if (item.mediaKind === 'embed' && !item.streamUrl) return 'iframe';
-    return 'direct';
-  });
+  const [streamMode, setStreamMode] = useState<StreamMode>(() => chooseInitialMode(item, privacyMode));
   const [error, setError] = useState<string | null>(null);
+  const [proxyBlockedFallback, setProxyBlockedFallback] = useState(false);
+  const [allowIframeOnce, setAllowIframeOnce] = useState(false);
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   // Sync and resolve stream URL lazily when item changes
   useEffect(() => {
     let cancelled = false;
     setResolvedItem(item);
     setError(null);
+    setProxyBlockedFallback(false);
+    setAllowIframeOnce(false);
     setIframeLoaded(false);
+    setRetryNonce(0);
+    triedDirectAfterProxyRef.current = false;
+    triedProxyAfterDirectRef.current = false;
+
+    const usePrivacy = privacyRef.current;
 
     if (!item.isVideo) {
       setStreamMode('iframe');
@@ -39,19 +74,13 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
     }
 
     if (item.streamUrl) {
-      if (item.mediaKind === 'embed' && item.streamUrl === item.url) {
-        setStreamMode('iframe');
-      } else if (item.mediaKind === 'hls') {
-        setStreamMode('proxy');
-      } else {
-        setStreamMode('direct');
-      }
+      setStreamMode(chooseInitialMode(item, usePrivacy));
       setResolving(false);
       return;
     }
 
     setResolving(true);
-    fetch(`/api/item/${encodeURIComponent(item.id)}?resolve=1`)
+    apiFetch(`/api/item/${encodeURIComponent(item.id)}?resolve=1`)
       .then(async (res) => {
         const data = (await res.json().catch(() => null)) as { item?: PublicVideoItem; error?: string } | null;
         if (!res.ok || !data?.item) {
@@ -60,13 +89,7 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
         if (cancelled) return;
         const next = data.item;
         setResolvedItem(next);
-        if (!next.isVideo || (next.mediaKind === 'embed' && (!next.streamUrl || next.streamUrl === next.url))) {
-          setStreamMode('iframe');
-        } else if (next.mediaKind === 'hls' || /\.m3u8(\?|$)/i.test(next.streamUrl || '')) {
-          setStreamMode('proxy');
-        } else {
-          setStreamMode('direct');
-        }
+        setStreamMode(chooseInitialMode(next, privacyRef.current));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -81,6 +104,56 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
       cancelled = true;
     };
   }, [item]);
+
+  // Immediately tighten routing only when privacyMode transitions from off -> on
+  const prevPrivacyRef = useRef(privacyMode);
+  useEffect(() => {
+    const turnedOn = privacyMode && !prevPrivacyRef.current;
+    prevPrivacyRef.current = privacyMode;
+    if (turnedOn) {
+      setAllowIframeOnce(false);
+      setIframeLoaded(false);
+      setError(null);
+      setProxyBlockedFallback(false);
+      setStreamMode((prev) => (prev === 'direct' && resolvedItem.isVideo ? 'proxy' : prev));
+    }
+  }, [privacyMode, resolvedItem.isVideo]);
+
+  const handlePlaybackFailure = () => {
+    if (streamMode === 'direct') {
+      if (!triedProxyAfterDirectRef.current) {
+        triedProxyAfterDirectRef.current = true;
+        setStreamMode('proxy');
+        return;
+      }
+      setError('تعذر تشغيل هذا الفيديو داخل المشغل. يمكنك فتح الرابط الأصلي في المتصفح الخارجي.');
+      return;
+    }
+
+    if (streamMode === 'proxy') {
+      // Never silently drop to direct device IP when privacy mode is on and direct fallback is disabled
+      if (privacyMode && !allowDirectFallback) {
+        setProxyBlockedFallback(true);
+        setError(
+          'تعذر تشغيل البث عبر وسيط الخادم لهذا المصدر. لم يتم التحويل إلى الاتصال المباشر تلقائياً حفاظاً على خصوصية عنوان IP لجهازك.'
+        );
+        return;
+      }
+
+      if (resolvedItem.mediaKind === 'embed') {
+        setStreamMode('iframe');
+        return;
+      }
+
+      if (!triedDirectAfterProxyRef.current && resolvedItem.streamUrl) {
+        triedDirectAfterProxyRef.current = true;
+        setStreamMode('direct');
+        return;
+      }
+
+      setError('تعذر تشغيل البث داخل المشغل (قد يمنع المصدر التشغيل المباشر). يمكنك فتح الرابط الأصلي في المتصفح.');
+    }
+  };
 
   // Attach HLS.js or native <video> source
   useEffect(() => {
@@ -102,16 +175,7 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
 
     let hls: Hls | null = null;
     setError(null);
-
-    const handleFallback = () => {
-      if (streamMode === 'direct') {
-        setStreamMode('proxy');
-      } else if (resolvedItem.mediaKind === 'embed') {
-        setStreamMode('iframe');
-      } else {
-        setError('تعذر تشغيل البث داخل المشغل (قد يمنع المصدر التشغيل المباشر). يمكنك فتح الرابط الأصلي في المتصفح.');
-      }
-    };
+    setProxyBlockedFallback(false);
 
     if (looksLikeHls && Hls.isSupported()) {
       hls = new Hls({
@@ -128,7 +192,7 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
         if (data.fatal) {
           hls?.destroy();
           hls = null;
-          handleFallback();
+          handlePlaybackFailure();
         }
       });
     } else {
@@ -145,10 +209,35 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
       video.removeAttribute('src');
       video.load();
     };
-  }, [resolving, streamMode, resolvedItem, autoPlay]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolving, streamMode, resolvedItem, autoPlay, retryNonce, privacyMode, allowDirectFallback]);
 
   const safeExternalUrl = isSafeHttpUrl(resolvedItem.url) ? resolvedItem.url : undefined;
+  const posterSrc = resolveThumbnailSrc(resolvedItem, privacyMode);
   const mutedText = dark ? 'text-slate-400' : 'text-slate-600';
+  const showIframeGate = streamMode === 'iframe' && privacyMode && !allowIframeOnce;
+
+  const canTryDirect =
+    resolvedItem.isVideo &&
+    Boolean(resolvedItem.streamUrl || safeExternalUrl);
+
+  const retryViaProxy = () => {
+    setError(null);
+    setProxyBlockedFallback(false);
+    setStreamMode('proxy');
+    setRetryNonce((n) => n + 1);
+  };
+
+  const switchToExplicitDirect = () => {
+    setError(null);
+    setProxyBlockedFallback(false);
+    if (resolvedItem.mediaKind === 'embed' && (!resolvedItem.streamUrl || resolvedItem.streamUrl === resolvedItem.url)) {
+      setAllowIframeOnce(true);
+      setStreamMode('iframe');
+      return;
+    }
+    setStreamMode('direct');
+  };
 
   return (
     <div className="space-y-3">
@@ -156,7 +245,34 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
         {resolving ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-slate-300">
             <Loader2 className="h-7 w-7 animate-spin text-sky-400" aria-hidden="true" />
-            <p className="text-sm">جاري تجهيز رابط البث المباشر…</p>
+            <p className="text-sm">جاري تجهيز رابط البث عبر الخادم…</p>
+          </div>
+        ) : showIframeGate ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-950 px-6 text-center text-slate-200">
+            <ShieldAlert className="h-8 w-8 text-amber-400" aria-hidden="true" />
+            <div className="max-w-md space-y-1.5">
+              <p className="text-sm font-semibold text-white">
+                تنبيه خصوصية قبل فتح الصفحة الكاملة
+              </p>
+              <p className="text-xs leading-relaxed text-slate-300">
+                البحث والصور وبث الفيديو تمر عبر وسيط الخادم، لكن عرض صفحة ويب تفاعلية كاملة (<bdi dir="ltr" className="font-mono text-slate-100">{resolvedItem.host}</bdi>) يتصل مباشرة من جهازك وسيظهر عنوان IP الخاص بك للموقع.
+              </p>
+            </div>
+            {safeExternalUrl ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setIframeLoaded(false);
+                  setAllowIframeOnce(true);
+                }}
+                className="mt-1 inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400"
+              >
+                <Globe className="h-4 w-4 shrink-0" aria-hidden="true" />
+                متابعة وفتح الصفحة (اتصال مباشر من جهازك)
+              </button>
+            ) : (
+              <p className="text-xs text-slate-400">الرابط غير صالح للعرض داخل المتصفح.</p>
+            )}
           </div>
         ) : streamMode === 'iframe' ? (
           safeExternalUrl ? (
@@ -188,16 +304,8 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
             controls
             playsInline
             preload="metadata"
-            poster={isSafeHttpUrl(resolvedItem.thumbnail) ? resolvedItem.thumbnail : undefined}
-            onError={() => {
-              if (streamMode === 'direct') {
-                setStreamMode('proxy');
-              } else if (resolvedItem.mediaKind === 'embed') {
-                setStreamMode('iframe');
-              } else {
-                setError('تعذر تشغيل هذا الفيديو داخل المشغل. جرّب فتحه مباشرة في المتصفح الخارجي.');
-              }
-            }}
+            poster={posterSrc}
+            onError={handlePlaybackFailure}
             className="h-full w-full bg-black object-contain"
           />
         )}
@@ -206,39 +314,76 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
       {/* Stream mode & external link utility strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          {resolvedItem.isVideo && (
+          {resolvedItem.isVideo ? (
             <>
-              <span className={mutedText}>
-                وضع العرض:{' '}
-                <strong className={dark ? 'font-medium text-slate-200' : 'font-medium text-slate-800'}>
-                  {streamMode === 'direct'
-                    ? 'بث مباشر من المصدر'
-                    : streamMode === 'proxy'
-                      ? 'بث عبر وكيل الخادم'
-                      : 'متصفح الصفحة'}
-                </strong>
+              <span className={`inline-flex items-center gap-1.5 ${mutedText}`}>
+                {streamMode === 'proxy' && (
+                  <Shield
+                    className={`h-3.5 w-3.5 shrink-0 ${dark ? 'text-emerald-400' : 'text-emerald-700'}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>
+                  المسار:{' '}
+                  <strong className={dark ? 'font-medium text-slate-200' : 'font-medium text-slate-800'}>
+                    {streamMode === 'proxy'
+                      ? 'بث عبر وسيط الخادم (IP جهازك مخفي)'
+                      : streamMode === 'direct'
+                        ? 'اتصال مباشر من جهازك'
+                        : 'عرض مباشر للصفحة (من اتصال جهازك)'}
+                  </strong>
+                </span>
               </span>
               <span aria-hidden="true" className={mutedText}>·</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setStreamMode((prev) =>
-                    prev === 'direct' ? 'proxy' : prev === 'proxy' ? 'iframe' : 'direct'
-                  );
-                }}
-                className={`inline-flex min-h-[32px] items-center gap-1.5 font-medium underline-offset-4 hover:underline whitespace-nowrap ${
-                  dark ? 'text-sky-400' : 'text-sky-700'
-                }`}
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                تبديل مصدر البث
-              </button>
+              {privacyMode ? (
+                streamMode === 'proxy' ? (
+                  canTryDirect && (
+                    <button
+                      type="button"
+                      onClick={switchToExplicitDirect}
+                      className={`inline-flex min-h-[32px] items-center gap-1.5 font-medium underline-offset-4 hover:underline whitespace-nowrap ${
+                        dark ? 'text-amber-300' : 'text-amber-800'
+                      }`}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      اتصال مباشر (يظهر IP جهازك)
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    onClick={retryViaProxy}
+                    className={`inline-flex min-h-[32px] items-center gap-1.5 font-medium underline-offset-4 hover:underline whitespace-nowrap ${
+                      dark ? 'text-sky-400' : 'text-sky-700'
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+                    العودة إلى وسيط الخادم
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setStreamMode((prev) =>
+                      prev === 'direct' ? 'proxy' : prev === 'proxy' ? 'iframe' : 'direct'
+                    );
+                  }}
+                  className={`inline-flex min-h-[32px] items-center gap-1.5 font-medium underline-offset-4 hover:underline whitespace-nowrap ${
+                    dark ? 'text-sky-400' : 'text-sky-700'
+                  }`}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  تبديل مصدر البث
+                </button>
+              )}
             </>
-          )}
-          {!resolvedItem.isVideo && (
+          ) : (
             <span className={mutedText}>
-              إذا لم تظهر الصفحة (بسبب سياسة منع التضمين في الموقع)، استخدم رابط الفتح الخارجي.
+              {showIframeGate
+                ? 'لم يتم الاتصال بالموقع بعد؛ اضغط للمتابعة المباشرة من جهازك أو افتحه خارجياً.'
+                : 'عرض مباشر للصفحة (من اتصال جهازك). إذا منع الموقع التضمين، استخدم رابط الفتح الخارجي.'}
             </span>
           )}
         </div>
@@ -253,7 +398,7 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
             }`}
           >
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-            فتح الرابط الأصلي
+            {privacyMode ? 'فتح الرابط الأصلي (خارج الوسيط)' : 'فتح الرابط الأصلي'}
           </a>
         )}
       </div>
@@ -261,14 +406,45 @@ export function MediaPlayer({ item, autoPlay = true, dark = false }: MediaPlayer
       {error && (
         <div
           role="alert"
-          className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+          className={`space-y-2.5 rounded-md border px-3 py-2.5 text-xs ${
             dark
               ? 'border-amber-800/80 bg-amber-950/60 text-amber-200'
               : 'border-amber-200 bg-amber-50 text-amber-900'
           }`}
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{error}</span>
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+          {proxyBlockedFallback && (
+            <div className="flex flex-wrap items-center gap-2 pr-6">
+              <button
+                type="button"
+                onClick={retryViaProxy}
+                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold whitespace-nowrap transition-colors ${
+                  dark
+                    ? 'bg-sky-600 text-white hover:bg-sky-500'
+                    : 'bg-sky-700 text-white hover:bg-sky-800'
+                }`}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                إعادة المحاولة عبر الوسيط
+              </button>
+              {canTryDirect && (
+                <button
+                  type="button"
+                  onClick={switchToExplicitDirect}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                    dark
+                      ? 'border-amber-700 bg-transparent text-amber-200 hover:bg-amber-900/40'
+                      : 'border-amber-300 bg-white text-amber-950 hover:bg-amber-100/60'
+                  }`}
+                >
+                  الاتصال المباشر (يظهر IP جهازك)
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -25,6 +25,7 @@ export interface PublicVideoItem {
   url: string;
   streamUrl?: string;
   proxyStreamUrl?: string;
+  proxyThumbnailUrl?: string;
   thumbnail?: string;
   durationSec?: number;
   uploader?: string;
@@ -60,6 +61,26 @@ export interface ExtractResponse {
   playlist?: PublicPlaylist;
 }
 
+export interface PrivacyRuntimeStatus {
+  privacyModeDefault: boolean;
+  allowDirectFallback: boolean;
+  envFileLoaded: boolean;
+  proxyConfigured: boolean;
+  proxyCount: number;
+  proxyProtocols: string[];
+  activeProxyLabel: string | null;
+  healthyProxyCount: number;
+  accessCodeEnabled: boolean;
+  allowedTelegramCount: number;
+  lastProbe: {
+    ok: boolean;
+    checkedAt: number;
+    latencyMs: number;
+    viaProxy: boolean;
+    label: string | null;
+  } | null;
+}
+
 export interface BotRuntimeStatus {
   configured: boolean;
   running: boolean;
@@ -87,6 +108,29 @@ export interface BotRuntimeStatus {
     activeDownloads: number;
     maxConcurrentDownloads: number;
   };
+  privacy: PrivacyRuntimeStatus;
+}
+
+export interface AuthStatus {
+  requiresAuth: boolean;
+  authenticated: boolean;
+  privacy: {
+    defaultEnabled: boolean;
+    allowDirectFallback: boolean;
+    proxyConfigured: boolean;
+    proxyCount: number;
+    envFileLoaded: boolean;
+  };
+}
+
+export interface ProxyProbeResult {
+  ok: boolean;
+  viaProxy: boolean;
+  proxyLabel?: string | null;
+  latencyMs: number;
+  exitIp?: string | null;
+  masked?: boolean;
+  error?: string;
 }
 
 export interface HistoryEntry {

@@ -2,6 +2,7 @@ import { Bot, InlineKeyboard, InputFile, webhookCallback } from 'grammy';
 import type { Context } from 'grammy';
 import type { RequestHandler } from 'express';
 import { CACHE_TTL_MS, mediaCache } from './cache.ts';
+import { getPrivacyModeDefault, isTelegramUserAllowed } from './config.ts';
 import {
   MAX_CONCURRENT_DOWNLOADS,
   MAX_PLAYLIST_ITEMS,
@@ -11,6 +12,7 @@ import {
   formatDuration,
   getEngineInfo,
 } from './extractor.ts';
+import { getPrivacyRuntimeStatus, redactSecretsInText } from './proxy.ts';
 import {
   parseSmartInput,
   sanitizeAndFixTitle,
@@ -22,6 +24,7 @@ import {
   escapeHtml,
   isValidId,
   parseHttpUrlSyntax,
+  signProxyToken,
   timingSafeEqualStr,
 } from './security.ts';
 import type { BotRuntimeStatus, Quality, VideoItem } from './types.ts';
@@ -40,6 +43,7 @@ class TelegramBotManager {
   private webhookSecret: string | null = null;
   private handler: RequestHandler | null = null;
   private readonly userPreferTranslated = new Map<number, boolean>();
+  private readonly userPrivacyMode = new Map<number, boolean>();
 
   private getPreferTranslated(userId?: number): boolean {
     if (!userId) return true;
@@ -51,6 +55,20 @@ class TelegramBotManager {
     if (this.userPreferTranslated.size > MAX_USER_PREFS) {
       const oldest = this.userPreferTranslated.keys().next().value;
       if (oldest !== undefined) this.userPreferTranslated.delete(oldest);
+    }
+  }
+
+  private getPrivacyMode(userId?: number): boolean {
+    const def = getPrivacyModeDefault();
+    if (!userId) return def;
+    return this.userPrivacyMode.get(userId) ?? def;
+  }
+
+  private setPrivacyMode(userId: number, value: boolean): void {
+    this.userPrivacyMode.set(userId, value);
+    if (this.userPrivacyMode.size > MAX_USER_PREFS) {
+      const oldest = this.userPrivacyMode.keys().next().value;
+      if (oldest !== undefined) this.userPrivacyMode.delete(oldest);
     }
   }
 
@@ -105,6 +123,7 @@ class TelegramBotManager {
         activeDownloads: engines.activeDownloads,
         maxConcurrentDownloads: MAX_CONCURRENT_DOWNLOADS,
       },
+      privacy: getPrivacyRuntimeStatus(),
     };
   }
 
@@ -136,7 +155,7 @@ class TelegramBotManager {
     this.registerHandlers(bot);
 
     bot.catch((err) => {
-      console.error('[telegram-bot] handler error:', err.message);
+      console.error('[telegram-bot] handler error:', redactSecretsInText(err.message));
     });
 
     try {
@@ -147,7 +166,7 @@ class TelegramBotManager {
       this.running = false;
       this.mode = 'disabled';
       this.lastError = 'تعذر التحقق من توكن البوت لدى تيليجرام. تأكد من صلاحية التوكن في الإعدادات السرية.';
-      console.error('[telegram-bot] failed to initialize getMe:', err instanceof Error ? err.message : 'unknown');
+      console.error('[telegram-bot] failed to initialize getMe:', redactSecretsInText(err instanceof Error ? err.message : 'unknown'));
       return;
     }
 
@@ -175,7 +194,7 @@ class TelegramBotManager {
       } catch (err) {
         this.webhookActive = false;
         this.lastError = 'تعذر تسجيل رابط Webhook؛ جاري التبديل إلى وضع Polling.';
-        console.error('[telegram-bot] webhook setup failed:', err instanceof Error ? err.message : 'unknown');
+        console.error('[telegram-bot] webhook setup failed:', redactSecretsInText(err instanceof Error ? err.message : 'unknown'));
       }
     }
 
@@ -193,13 +212,13 @@ class TelegramBotManager {
         .catch((err) => {
           this.running = false;
           this.lastError = 'توقف اتصال البوت (قد يكون يعمل على خادم آخر بنفس التوكن).';
-          console.error('[telegram-bot] polling stopped:', err instanceof Error ? err.message : 'unknown');
+          console.error('[telegram-bot] polling stopped:', redactSecretsInText(err instanceof Error ? err.message : 'unknown'));
         });
     } catch (err) {
       this.running = false;
       this.mode = 'disabled';
       this.lastError = 'تعذر تشغيل اتصال البوت.';
-      console.error('[telegram-bot] start error:', err instanceof Error ? err.message : 'unknown');
+      console.error('[telegram-bot] start error:', redactSecretsInText(err instanceof Error ? err.message : 'unknown'));
     }
   }
 
@@ -218,10 +237,12 @@ class TelegramBotManager {
     }
   }
 
-  private buildWatchUrl(pathAndQuery: string, fallbackUrl: string): string {
+  private buildWatchUrl(pathAndQuery: string, fallbackUrl: string, privacyEnabled?: boolean): string {
     const base = this.getBaseUrl();
     if (base && base.startsWith('https://')) {
-      return `${base}${pathAndQuery}`;
+      const sep = pathAndQuery.includes('?') ? '&' : '?';
+      const suffix = privacyEnabled === false ? `${sep}privacy=0` : '';
+      return `${base}${pathAndQuery}${suffix}`;
     }
     return fallbackUrl;
   }
@@ -230,9 +251,10 @@ class TelegramBotManager {
     item: VideoItem,
     isPrivate: boolean,
     playlistCtx?: { playlistId: string; page: number },
-    siteItem?: VideoItem | null
+    siteItem?: VideoItem | null,
+    privacyEnabled = true
   ): { text: string; keyboard: InlineKeyboard } {
-    const watchUrl = this.buildWatchUrl(`/watch?id=${encodeURIComponent(item.id)}`, item.streamUrl || item.url);
+    const watchUrl = this.buildWatchUrl(`/watch?id=${encodeURIComponent(item.id)}`, item.streamUrl || item.url, privacyEnabled);
     const kb = new InlineKeyboard();
     const backSuffix = playlistCtx ? `|${playlistCtx.playlistId}|${playlistCtx.page}` : '';
 
@@ -240,7 +262,7 @@ class TelegramBotManager {
       this.buildOpenUrlButton(kb, 'مشاهدة (بث مباشر)', watchUrl, isPrivate);
       kb.text('تحميل', `dlm|${item.id}${backSuffix}`);
       if (siteItem && siteItem.id !== item.id) {
-        const siteWatch = this.buildWatchUrl(`/watch?id=${encodeURIComponent(siteItem.id)}`, siteItem.url);
+        const siteWatch = this.buildWatchUrl(`/watch?id=${encodeURIComponent(siteItem.id)}`, siteItem.url, privacyEnabled);
         kb.row();
         this.buildOpenUrlButton(kb, 'فتح وتصفح الموقع بالكامل', siteWatch, isPrivate);
       }
@@ -260,9 +282,13 @@ class TelegramBotManager {
     if (duration) metaParts.push(duration);
     const metaLine = `\n<code>${escapeHtml(metaParts.join(' · '))}</code>`;
 
+    const privacy = getPrivacyRuntimeStatus();
+    const routeHint = privacy.proxyConfigured
+      ? 'وسيط الخادم + البروكسي الصادر'
+      : 'وسيط الخادم';
     const promptLine = item.isVideo
-      ? 'اختر <b>مشاهدة</b> للبث المباشر أو <b>تحميل</b> (جودة متوسطة أو عالية فقط):'
-      : 'الموقع جاهز للتصفح المباشر، أو يمكنك محاولة تحميله كفيديو:';
+      ? `اختر <b>مشاهدة</b> للبث عبر ${routeHint} أو <b>تحميل</b> (جودة متوسطة أو عالية فقط):`
+      : 'الموقع جاهز للفتح. <i>ملاحظة: البحث والتحميل وبث الفيديو تمر عبر الخادم، أما تصفح الصفحة الكاملة فيتم من اتصال جهازك مع تنبيه قبل الفتح.</i>';
 
     return {
       text: `<b>${escapeHtml(item.title.slice(0, 180))}</b>${metaLine}\n\n${promptLine}`,
@@ -424,7 +450,13 @@ class TelegramBotManager {
         const cached = mediaCache.getVideo(result.item.id);
         const siteItem = result.siteItem ? mediaCache.getVideo(result.siteItem.id) : null;
         if (cached) {
-          const payload = this.buildVideoOptionsPayload(cached, isPrivate, parentBack, siteItem);
+          const payload = this.buildVideoOptionsPayload(
+            cached,
+            isPrivate,
+            parentBack,
+            siteItem,
+            this.getPrivacyMode(ctx.from?.id)
+          );
           await this.safeEditHtml(ctx, chatId, messageId, payload.text, payload.keyboard);
           return;
         }
@@ -452,6 +484,25 @@ class TelegramBotManager {
   }
 
   private registerHandlers(bot: Bot): void {
+    // Enforce optional ALLOWED_TELEGRAM_IDS allowlist so a private proxy cannot be abused
+    bot.use(async (ctx, next) => {
+      const userId = ctx.from?.id;
+      if (!isTelegramUserAllowed(userId)) {
+        if (ctx.callbackQuery) {
+          await ctx.answerCallbackQuery({ text: 'غير مصرح لك باستخدام هذا البوت الخاص.', show_alert: true }).catch(() => undefined);
+        } else if (ctx.message) {
+          await ctx
+            .reply(
+              `هذا البوت مقيد بالمستخدمين المصرّح لهم فقط.\nمعرّف حسابك (User ID): <code>${escapeHtml(String(userId ?? 'غير معروف'))}</code>`,
+              { parse_mode: 'HTML' }
+            )
+            .catch(() => undefined);
+        }
+        return;
+      }
+      await next();
+    });
+
     const welcomeText =
       '<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n' +
       '• <b>اكتب اسم أي مقطع أو فيلم:</b> مثل <code>فلم انسبشن مترجمم</code> — سأصحح الاسم تلقائياً وأبحث في <b>جميع المواقع والمنصات</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n' +
@@ -461,10 +512,37 @@ class TelegramBotManager {
       '  أو أرسل رابط الموقع متبوعاً بكلمة البحث.\n' +
       '• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه لك مباشرة وأستخرج كل الفيديوهات بداخله للمشاهدة أو التحميل.\n' +
       '• <b>جودات التحميل:</b> متوسطة (480p) أو عالية (1080p) فقط.\n' +
-      '• لتبديل أولوية النسخ المترجمة الافتراضية استخدم الأمر /translated.';
+      '• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لعرض أو تبديل وضع الخصوصية والوسيط.';
 
     bot.command(['start', 'help'], async (ctx) => {
       await ctx.reply(welcomeText, { parse_mode: 'HTML' });
+    });
+
+    bot.command('privacy', async (ctx) => {
+      const userId = ctx.from?.id;
+      if (!userId) return;
+      const arg = (ctx.match || '').trim().toLowerCase();
+      let enabled = this.getPrivacyMode(userId);
+      if (arg === 'on' || arg === '1' || arg === 'تفعيل') {
+        enabled = true;
+        this.setPrivacyMode(userId, true);
+      } else if (arg === 'off' || arg === '0' || arg === 'ايقاف' || arg === 'إيقاف') {
+        enabled = false;
+        this.setPrivacyMode(userId, false);
+      }
+      const status = getPrivacyRuntimeStatus();
+      const proxyLine = status.proxyConfigured
+        ? `البروكسي الصادر: <b>مفعّل</b> (${status.proxyCount} خادم · ${escapeHtml(status.proxyProtocols.join(', ').toUpperCase())})`
+        : 'البروكسي الصادر: <b>غير مضبوط</b> (تمر الطلبات عبر IP الخادم نفسه)';
+      await ctx.reply(
+        `<b>حالة الخصوصية والوسيط</b>\n\n` +
+          `• وضع الخصوصية الافتراضي: <b>${enabled ? 'مفعّل' : 'متوقف'}</b>\n` +
+          `• ${proxyLine}\n` +
+          `• حماية الرجوع المباشر: <b>${status.allowDirectFallback ? 'يسمح بالرجوع المباشر' : 'صارمة (لا رجوع تلقائي)'}</b>\n\n` +
+          `تمر عمليات البحث والفحص والتحميل وبث الفيديو والصور المصغّرة تلقائياً عبر الخادم لإخفاء عنوان IP جهازك. ` +
+          `أما فتح صفحات الويب الكاملة خارجياً فيتطلب VPN على جهازك لإخفاء IP الهاتف.`,
+        { parse_mode: 'HTML' }
+      );
     });
 
     bot.command('translated', async (ctx) => {
@@ -649,7 +727,13 @@ class TelegramBotManager {
           return;
         }
 
-        const payload = this.buildVideoOptionsPayload(item, isPrivate, playlistCtx);
+        const payload = this.buildVideoOptionsPayload(
+          item,
+          isPrivate,
+          playlistCtx,
+          null,
+          this.getPrivacyMode(ctx.from?.id)
+        );
         await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
         return;
       }
@@ -711,8 +795,18 @@ class TelegramBotManager {
             const kb = new InlineKeyboard();
             const base = this.getBaseUrl();
             if (base && base.startsWith('https://')) {
-              kb.url('تحميل عبر المتصفح', `${base}/api/download/${encodeURIComponent(item.id)}?quality=${quality}`).row();
-              this.buildOpenUrlButton(kb, 'مشاهدة (بث مباشر)', `${base}/watch?id=${encodeURIComponent(item.id)}`, isPrivate);
+              const dlToken = signProxyToken(`item:${item.id}`, '', CACHE_TTL_MS, 'media');
+              const privacySuffix = this.getPrivacyMode(ctx.from?.id) ? '' : '&privacy=0';
+              kb.url(
+                'تحميل عبر المتصفح',
+                `${base}/api/download/${encodeURIComponent(item.id)}?quality=${quality}&t=${encodeURIComponent(dlToken)}`
+              ).row();
+              this.buildOpenUrlButton(
+                kb,
+                'مشاهدة (بث مباشر)',
+                `${base}/watch?id=${encodeURIComponent(item.id)}${privacySuffix}`,
+                isPrivate
+              );
             }
             if (quality === 'high') {
               kb.row().text('تجربة الجودة المتوسطة', `dl|m|${item.id}${backSuffix}`);

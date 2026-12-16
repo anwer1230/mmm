@@ -6,16 +6,26 @@ export const FIXED_BOT_PY = String.raw`"""
   - البحث داخل موقع محدد (site:domain الكلمة، الكلمة | domain، أو رابط/دومين + كلمة)
   - فتح الدومينات المباشرة (مثل example.com) وعرض «فتح وتصفح الموقع بالكامل» مع استخراج الفيديوهات
   - أولوية النسخ المترجمة تلقائياً (prefer_translated) مع الأمر /translated وزر تبديل مباشر
+  - وضع الخصوصية والوسيط: تمرير بث الفيديو والصور عبر الخادم (/stream و /thumb)، ودعم بروكسي خارجي
+    (OUTBOUND_PROXY_URL)، وقائمة معرّفات تيليجرام المسموحة (ALLOWED_TELEGRAM_IDS)، والأمر /privacy.
   - جميع إصلاحات الأمان والثبات: HTML مهرب، asyncio.to_thread، حماية الشبكة الداخلية، hls.js،
     تقسيم الصفحات، زر الرجوع للقائمة، مجلدات مؤقتة مستقلة، وخيارا التحميل (متوسطة / عالية فقط).
 
-اضبط المتغيرات البيئية قبل التشغيل:
-  BOT_TOKEN : التوكن الجديد من @BotFather (بعد إلغاء أي توكن سابق عبر /revoke)
-  BASE_URL  : رابط الخدمة العام بصيغة HTTPS مثل https://your-service.onrender.com
-  PORT      : رقم المنفذ (اختياري، الافتراضي 8080)
+انسخ ملف .env.example إلى .env واضبط المتغيرات داخله (يُقرأ تلقائياً عبر python-dotenv):
+  BOT_TOKEN (أو TELEGRAM_BOT_TOKEN) : التوكن الجديد من @BotFather
+  BASE_URL (أو PUBLIC_BASE_URL)     : رابط الخدمة العام بصيغة HTTPS مثل https://your-service.onrender.com
+  OUTBOUND_PROXY_URL                : رابط بروكسي اختياري (http/https/socks4/socks5/socks5h)
+  PRIVACY_MODE_DEFAULT              : true افتراضياً
+  ALLOW_DIRECT_FALLBACK             : false افتراضياً
+  PROXY_ALLOW_UNRESOLVED_DNS        : false افتراضياً
+  ALLOWED_TELEGRAM_IDS              : معرّفات تيليجرام المسموحة مفصولة بفواصل (اختياري)
+  PORT                              : رقم المنفذ (اختياري، الافتراضي 8080)
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -34,8 +44,9 @@ from collections import OrderedDict
 import requests
 import yt_dlp
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from duckduckgo_search import DDGS
-from flask import Flask, render_template_string, request
+from flask import Flask, Response, render_template_string, request, stream_with_context
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.ext import (
     Application,
@@ -47,9 +58,40 @@ from telegram.ext import (
 )
 from waitress import serve
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+load_dotenv(override=False)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+BASE_URL = (
+    os.environ.get("BASE_URL")
+    or os.environ.get("PUBLIC_BASE_URL")
+    or os.environ.get("APP_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or ""
+).strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
+OUTBOUND_PROXY_URL = os.environ.get("OUTBOUND_PROXY_URL", "").strip()
+PRIVACY_MODE_DEFAULT = _env_bool("PRIVACY_MODE_DEFAULT", True)
+ALLOW_DIRECT_FALLBACK = _env_bool("ALLOW_DIRECT_FALLBACK", False)
+PROXY_ALLOW_UNRESOLVED_DNS = _env_bool("PROXY_ALLOW_UNRESOLVED_DNS", False)
+ALLOWED_TELEGRAM_IDS = {
+    int(part)
+    for part in re.split(r"[\s,;]+", os.environ.get("ALLOWED_TELEGRAM_IDS", "").strip())
+    if part.isdigit()
+}
+_PROXY_HMAC_KEY = os.urandom(32)
+_SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+if OUTBOUND_PROXY_URL and urllib.parse.urlparse(OUTBOUND_PROXY_URL).scheme.lower() not in _SUPPORTED_PROXY_SCHEMES:
+    OUTBOUND_PROXY_URL = ""
 
 CACHE_TTL_SECONDS = 30 * 60
 MAX_CACHE_ITEMS = 1500
@@ -160,18 +202,97 @@ def assert_safe_url(raw_url: str) -> str:
     if "." not in host:
         raise ValueError("اسم النطاق في الرابط غير صالح.")
 
-    infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except OSError:
+        if PROXY_ALLOW_UNRESOLVED_DNS and OUTBOUND_PROXY_URL:
+            return parsed.geturl()
+        raise ValueError("تعذر العثور على اسم النطاق المطلوب.")
     for info in infos:
         if _is_private_ip(info[4][0]):
             raise ValueError("يشير هذا النطاق إلى عنوان شبكة داخلية غير مسموح به.")
     return parsed.geturl()
 
 
-def safe_get(url: str, timeout: int = 12, max_redirects: int = 5) -> requests.Response:
+def get_proxy_dict() -> dict[str, str] | None:
+    if not OUTBOUND_PROXY_URL:
+        return None
+    return {"http": OUTBOUND_PROXY_URL, "https": OUTBOUND_PROXY_URL}
+
+
+def apply_ydl_proxy(opts: dict) -> dict:
+    if OUTBOUND_PROXY_URL:
+        opts["proxy"] = OUTBOUND_PROXY_URL
+    return opts
+
+
+def redact_secrets(text: str) -> str:
+    cleaned = re.sub(r"\b((?:https?|socks[45][ah]?)://)([^/\s:@]+(?::[^/\s@]*)?)@", r"\1***:***@", text or "", flags=re.IGNORECASE)
+    if OUTBOUND_PROXY_URL:
+        cleaned = cleaned.replace(OUTBOUND_PROXY_URL, "[redacted-proxy]")
+    if BOT_TOKEN:
+        cleaned = cleaned.replace(BOT_TOKEN, "***")
+    return cleaned
+
+
+def is_user_allowed(user_id: int | None) -> bool:
+    if not ALLOWED_TELEGRAM_IDS:
+        return True
+    return user_id in ALLOWED_TELEGRAM_IDS
+
+
+def sign_proxy_token(url: str, scope: str = "thumb", ttl_sec: int = CACHE_TTL_SECONDS) -> str:
+    payload = json.dumps({"u": url, "s": scope, "e": int(time.time()) + ttl_sec}, separators=(",", ":")).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_PROXY_HMAC_KEY, f"{scope}:{encoded}".encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    return f"{encoded}.{sig}"
+
+
+def verify_proxy_token(token: str, expected_scope: str) -> str | None:
+    if not token or "." not in token or len(token) > 4096:
+        return None
+    encoded, sig = token.split(".", 1)
+    expected = hmac.new(_PROXY_HMAC_KEY, f"{expected_scope}:{encoded}".encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if data.get("s") != expected_scope or int(data.get("e", 0)) < int(time.time()):
+            return None
+        return str(data.get("u") or "")
+    except Exception:
+        return None
+
+
+_STRIPPED_HEADERS = {
+    "cookie", "authorization", "proxy-authorization", "x-forwarded-for",
+    "forwarded", "x-real-ip", "cf-connecting-ip", "true-client-ip", "host",
+}
+
+
+def safe_get(
+    url: str,
+    timeout: int = 12,
+    max_redirects: int = 5,
+    extra_headers: dict[str, str] | None = None,
+) -> requests.Response:
     current = assert_safe_url(url)
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"}
+    if extra_headers:
+        for k, v in extra_headers.items():
+            if k.lower().strip() not in _STRIPPED_HEADERS:
+                headers[k] = v
+    proxies = get_proxy_dict()
     for _ in range(max_redirects + 1):
-        resp = requests.get(current, headers=headers, timeout=timeout, allow_redirects=False, stream=True)
+        resp = requests.get(
+            current,
+            headers=headers,
+            proxies=proxies,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
         if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
             next_url = urllib.parse.urljoin(current, resp.headers["Location"])
             resp.close()
@@ -286,19 +407,26 @@ BROWSER_PLAYER_HTML = """<!DOCTYPE html>
     .bar a { color: #4ea8de; text-decoration: none; font-weight: 600; white-space: nowrap; }
     video { width: 100%; max-width: 960px; max-height: 82vh; background: #000; margin-top: 12px; }
     iframe { width: 100%; height: calc(100vh - 46px); border: 0; background: #fff; }
+    .gate { max-width: 440px; margin: 18vh auto 0; padding: 24px; text-align: center;
+            background: #16181d; border: 1px solid #2e2e36; border-radius: 10px; line-height: 1.7; font-size: 14px; }
+    .gate button { margin-top: 14px; padding: 10px 18px; border: 0; border-radius: 8px;
+                   background: #f59e0b; color: #0e0e10; font-weight: 700; cursor: pointer; }
   </style>
 </head>
 <body>
   <div class="bar">
     <span>{{ title }}</span>
-    <a href="{{ target_url }}" target="_blank" rel="noopener noreferrer">فتح خارجياً ↗</a>
+    <a href="{{ external_url }}" target="_blank" rel="noopener noreferrer">
+      {% if privacy_mode %}فتح خارجياً (خارج الوسيط) ↗{% else %}فتح خارجياً ↗{% endif %}
+    </a>
   </div>
   {% if is_video %}
     <video id="player" controls autoplay playsinline></video>
     <script>
-      const src = {{ target_url | tojson }};
+      const src = {{ stream_src | tojson }};
+      const isHls = {{ is_hls | tojson }};
       const video = document.getElementById("player");
-      if (src.toLowerCase().includes(".m3u8") && window.Hls && Hls.isSupported()) {
+      if (isHls && window.Hls && Hls.isSupported()) {
         const hls = new Hls();
         hls.loadSource(src);
         hls.attachMedia(video);
@@ -306,8 +434,25 @@ BROWSER_PLAYER_HTML = """<!DOCTYPE html>
         video.src = src;
       }
     </script>
+  {% elif privacy_mode %}
+    <div id="gate" class="gate">
+      <strong>تنبيه خصوصية قبل فتح الصفحة الكاملة</strong>
+      <p>البحث وبث الفيديو تمر عبر وسيط الخادم، لكن عرض صفحة ويب كاملة يتصل مباشرة من جهازك ويظهر عنوان IP الخاص بك للموقع.</p>
+      <button type="button" onclick="openDirect()">متابعة وفتح الصفحة (اتصال مباشر من جهازك)</button>
+    </div>
+    <script>
+      function openDirect() {
+        document.getElementById("gate").remove();
+        const f = document.createElement("iframe");
+        f.src = {{ external_url | tojson }};
+        f.referrerPolicy = "no-referrer";
+        f.allowFullscreen = true;
+        f.sandbox = "allow-scripts allow-same-origin allow-forms allow-presentation";
+        document.body.appendChild(f);
+      }
+    </script>
   {% else %}
-    <iframe src="{{ target_url }}" referrerpolicy="no-referrer" allowfullscreen
+    <iframe src="{{ external_url }}" referrerpolicy="no-referrer" allowfullscreen
             sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"></iframe>
   {% endif %}
   <script>
@@ -323,7 +468,73 @@ BROWSER_PLAYER_HTML = """<!DOCTYPE html>
 
 @app.route("/health")
 def health():
-    return {"ok": True}, 200
+    return {"ok": True, "proxy_configured": bool(OUTBOUND_PROXY_URL)}, 200
+
+
+@app.route("/stream/<vid_id>")
+def proxy_stream(vid_id: str):
+    data = VIDEO_CACHE.get(vid_id)
+    if not data or not data.get("is_video"):
+        return "الفيديو غير متاح للبث.", 404
+    token = request.args.get("t", "")
+    if token and verify_proxy_token(token, "media") != f"item:{vid_id}":
+        return "رمز البث غير صالح.", 403
+
+    target = data.get("stream_url") or data["url"]
+    headers: dict[str, str] = {}
+    rng = request.headers.get("Range", "").strip()
+    if rng and re.match(r"^bytes=\d*-\d*$", rng):
+        headers["Range"] = rng
+    try:
+        upstream = safe_get(target, timeout=25, extra_headers=headers)
+    except Exception:
+        return "تعذر جلب البث من المصدر.", 502
+
+    ct = (upstream.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
+    if not (ct.startswith(("video/", "audio/")) or ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl", "application/octet-stream")):
+        ct = "application/octet-stream"
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    resp = Response(stream_with_context(generate()), status=upstream.status_code, content_type=ct)
+    resp.headers["Accept-Ranges"] = "bytes"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if upstream.headers.get("Content-Length"):
+        resp.headers["Content-Length"] = upstream.headers["Content-Length"]
+    if upstream.headers.get("Content-Range"):
+        resp.headers["Content-Range"] = upstream.headers["Content-Range"]
+    return resp
+
+
+@app.route("/thumb")
+def proxy_thumb():
+    token = request.args.get("t", "")
+    target = verify_proxy_token(token, "thumb")
+    if not target:
+        return "رمز الصورة غير صالح.", 403
+    try:
+        upstream = safe_get(target, timeout=10)
+    except Exception:
+        return "", 502
+    try:
+        ct = (upstream.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not upstream.ok or not ct.startswith("image/") or ct == "image/svg+xml":
+            return "", 415
+        body = upstream.raw.read(5_000_001, decode_content=True)
+        if len(body) > 5_000_000:
+            return "", 413
+        resp = Response(body, status=200, content_type=ct)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "private, max-age=1800"
+        return resp
+    finally:
+        upstream.close()
 
 
 @app.route("/watch")
@@ -342,11 +553,19 @@ def watch_item():
     target = data.get("stream_url") or data["url"]
     if not target.startswith(("http://", "https://")):
         return "الرابط غير صالح.", 400
+    p_param = request.args.get("privacy")
+    privacy_mode = PRIVACY_MODE_DEFAULT if p_param is None else p_param != "0"
+    is_hls = ".m3u8" in target.lower()
+    media_token = sign_proxy_token(f"item:{vid_id}", "media")
+    stream_src = f"/stream/{urllib.parse.quote(vid_id)}?t={urllib.parse.quote(media_token)}" if privacy_mode else target
     return render_template_string(
         BROWSER_PLAYER_HTML,
-        target_url=target,
+        stream_src=stream_src,
+        external_url=data["url"],
         title=data.get("title", "متصفح البوت"),
         is_video=bool(data.get("is_video", True)),
+        is_hls=is_hls,
+        privacy_mode=privacy_mode,
     )
 
 
@@ -389,7 +608,7 @@ def search_across_all_websites(query: str, prefer_translated: bool = True) -> tu
         seen_urls.add(u)
         results.append(item)
 
-    with DDGS() as ddgs:
+    with DDGS(proxy=OUTBOUND_PROXY_URL or None) as ddgs:
         # 1. البحث في الفيديوهات عبر كافة المواقع
         for q in queries_to_run:
             try:
@@ -423,7 +642,7 @@ def search_across_all_websites(query: str, prefer_translated: bool = True) -> tu
                 pass
 
     # 3. بحث إضافي عبر yt-dlp (ytsearch15)
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10}
+    ydl_opts = apply_ydl_proxy({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10})
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         for q in queries_to_run:
             try:
@@ -468,7 +687,7 @@ def search_videos_smart(query: str, site_url: str | None = None, prefer_translat
         host = clean_domain(urllib.parse.urlparse(url).netloc)
         return host == domain or host.endswith(f".{domain}")
 
-    with DDGS() as ddgs:
+    with DDGS(proxy=OUTBOUND_PROXY_URL or None) as ddgs:
         for term in search_terms:
             try:
                 for v in ddgs.videos(f"site:{domain} {term}", max_results=10):
@@ -503,7 +722,7 @@ def search_videos_smart(query: str, site_url: str | None = None, prefer_translat
             except Exception:
                 pass
 
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10}
+    ydl_opts = apply_ydl_proxy({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10})
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         for term in search_terms:
             try:
@@ -623,13 +842,13 @@ def extract_url_content(url: str) -> tuple[str, object]:
         t = sanitize_and_fix_title(os.path.basename(path)) or "فيديو مباشر"
         return "single", {"title": t, "url": safe_url, "stream_url": safe_url, "is_video": True, "translated": is_translated_text(t)}
 
-    ydl_opts = {
+    ydl_opts = apply_ydl_proxy({
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
         "playlistend": MAX_PLAYLIST_ITEMS,
         "socket_timeout": 12,
-    }
+    })
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(safe_url, download=False)
@@ -649,7 +868,7 @@ def resolve_stream_url(url: str) -> tuple[str, str]:
     safe_url = assert_safe_url(url)
     if urllib.parse.urlparse(safe_url).path.lower().endswith(VIDEO_EXTENSIONS):
         return safe_url, sanitize_and_fix_title(os.path.basename(urllib.parse.urlparse(safe_url).path)) or "فيديو"
-    ydl_opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": "best[ext=mp4]/best"}
+    ydl_opts = apply_ydl_proxy({"quiet": True, "no_warnings": True, "noplaylist": True, "format": "best[ext=mp4]/best"})
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(safe_url, download=False)
@@ -669,7 +888,7 @@ def download_video_file(url: str, quality: str) -> tuple[str, str, str]:
 
     job_dir = tempfile.mkdtemp(prefix="anwer_dl_")
     try:
-        ydl_opts = {
+        ydl_opts = apply_ydl_proxy({
             "format": fmt,
             "noplaylist": True,
             "outtmpl": os.path.join(job_dir, "media.%(ext)s"),
@@ -677,7 +896,7 @@ def download_video_file(url: str, quality: str) -> tuple[str, str, str]:
             "max_filesize": 60 * 1024 * 1024,
             "quiet": True,
             "no_warnings": True,
-        }
+        })
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(safe_url, download=True)
             title = sanitize_and_fix_title(info.get("title") or "فيديو")
@@ -864,18 +1083,58 @@ async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_ba
     await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
+async def _reject_if_unauthorized(update: Update) -> bool:
+    user = update.effective_user
+    user_id = user.id if user else None
+    if is_user_allowed(user_id):
+        return False
+    if update.callback_query:
+        await update.callback_query.answer("غير مصرح لك باستخدام هذا البوت الخاص.", show_alert=True)
+    elif update.message:
+        await update.message.reply_text(
+            f"هذا البوت مقيد بالمستخدمين المصرّح لهم فقط.\nمعرّف حسابك (User ID): <code>{html.escape(str(user_id or 'غير معروف'))}</code>",
+            parse_mode="HTML",
+        )
+    return True
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _reject_if_unauthorized(update):
+        return
     await update.message.reply_text(
         "<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n"
         "• <b>اكتب اسم أي مقطع أو فيلم:</b> سأصحح الاسم تلقائياً وأبحث في <b>كل المواقع كافة</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n"
         "• <b>ابحث داخل موقع محدد:</b> <code>site:youtube.com شرح بايثون</code> أو <code>شرح بايثون | youtube.com</code> أو رابط متبوع بكلمة بحث.\n"
         "• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه مباشرة وأستخرج فيديوهاته للمشاهدة أو التحميل (متوسط / عالي فقط).\n"
-        "• لتبديل أولوية المترجم أرسل /translated.",
+        "• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لحالة أو تبديل وضع الخصوصية والوسيط.",
+        parse_mode="HTML",
+    )
+
+
+async def privacy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _reject_if_unauthorized(update):
+        return
+    arg = (context.args[0].strip().lower() if context.args else "")
+    enabled = context.user_data.get("privacy_mode", PRIVACY_MODE_DEFAULT)
+    if arg in ("on", "1", "تفعيل"):
+        enabled = True
+        context.user_data["privacy_mode"] = True
+    elif arg in ("off", "0", "ايقاف", "إيقاف"):
+        enabled = False
+        context.user_data["privacy_mode"] = False
+    proxy_state = "مفعّل" if OUTBOUND_PROXY_URL else "غير مضبوط (تمر الطلبات عبر IP الخادم نفسه)"
+    await update.message.reply_text(
+        "<b>حالة الخصوصية والوسيط</b>\n\n"
+        f"• وضع الخصوصية: <b>{'مفعّل' if enabled else 'متوقف'}</b>\n"
+        f"• البروكسي الخارجي: <b>{proxy_state}</b>\n\n"
+        "تمر عمليات البحث والفحص والتحميل وبث الفيديو عبر الخادم لإخفاء IP جهازك؛ أما الصفحات الكاملة فتتصل مباشرة من جهازك بعد التأكيد.",
         parse_mode="HTML",
     )
 
 
 async def toggle_translated_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _reject_if_unauthorized(update):
+        return
     current = context.user_data.get("prefer_translated", True)
     context.user_data["prefer_translated"] = not current
     state = "تفعيل" if not current else "إيقاف"
@@ -883,6 +1142,8 @@ async def toggle_translated_cmd(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _reject_if_unauthorized(update):
+        return
     raw_text = (update.message.text or "").strip()
     if not raw_text:
         return
@@ -950,6 +1211,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _reject_if_unauthorized(update):
+        return
     query = update.callback_query
     await query.answer()
     if query.data == "noop":
@@ -1063,7 +1326,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.delete()
         except Exception as err:
             await query.edit_message_text(
-                f"تعذر التحميل المباشر لهذا الرابط:\n<code>{html.escape(str(err)[:140])}</code>",
+                f"تعذر التحميل المباشر لهذا الرابط:\n<code>{html.escape(redact_secrets(str(err))[:140])}</code>",
                 parse_mode="HTML",
             )
         finally:
@@ -1073,11 +1336,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("يرجى تعيين المتغير البيئي BOT_TOKEN قبل التشغيل.")
+        raise RuntimeError("يرجى تعيين BOT_TOKEN أو TELEGRAM_BOT_TOKEN في ملف .env أو متغيرات البيئة.")
     threading.Thread(target=run_web, daemon=True).start()
     application = Application.builder().token(BOT_TOKEN).build()
     application.add_handler(CommandHandler(["start", "help"], start))
     application.add_handler(CommandHandler("translated", toggle_translated_cmd))
+    application.add_handler(CommandHandler("privacy", privacy_cmd))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(button_callback))
     print("البوت الشامل يعمل الآن...")

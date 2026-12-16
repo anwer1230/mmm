@@ -1,4 +1,4 @@
-import { generateId } from './security.ts';
+import { generateId, signProxyToken } from './security.ts';
 import type { PlaylistRecord, PublicVideoItem, VideoItem } from './types.ts';
 
 export const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -107,12 +107,22 @@ export function toPublicVideoItem(item: VideoItem, includeStream = false): Publi
   const params = new URLSearchParams({ id: item.id });
   if (item.playlistId) params.set('list', item.playlistId);
 
+  const streamToken = item.isVideo ? signProxyToken(`item:${item.id}`, '', CACHE_TTL_MS, 'media') : '';
+  const thumbToken = item.thumbnail
+    ? signProxyToken(item.thumbnail, item.referer || item.url, CACHE_TTL_MS, 'thumb')
+    : '';
+
   return {
     id: item.id,
     title: item.title,
     url: item.url,
     streamUrl: includeStream ? item.streamUrl : undefined,
-    proxyStreamUrl: item.isVideo ? `/api/stream/${encodeURIComponent(item.id)}` : undefined,
+    proxyStreamUrl: item.isVideo
+      ? `/api/stream/${encodeURIComponent(item.id)}?t=${encodeURIComponent(streamToken)}`
+      : undefined,
+    proxyThumbnailUrl: item.thumbnail
+      ? `/api/thumb-proxy?t=${encodeURIComponent(thumbToken)}`
+      : undefined,
     thumbnail: item.thumbnail,
     durationSec: item.durationSec,
     uploader: item.uploader,

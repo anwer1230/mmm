@@ -1,24 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   CheckCircle2,
   ExternalLink,
   Loader2,
   RefreshCw,
+  Shield,
   ShieldAlert,
 } from 'lucide-react';
-import type { BotRuntimeStatus } from '../types';
+import type { BotRuntimeStatus, ProxyProbeResult } from '../types';
+import { apiFetch } from '../utils/apiClient';
 
 export function BotSetupView() {
   const [status, setStatus] = useState<BotRuntimeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<ProxyProbeResult | null>(null);
 
   const fetchStatus = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/bot/status');
+      const res = await apiFetch('/api/bot/status');
       const data = (await res.json().catch(() => null)) as BotRuntimeStatus | null;
       if (!res.ok || !data) throw new Error('تعذر قراءة حالة الخادم.');
       setStatus(data);
@@ -33,15 +38,49 @@ export function BotSetupView() {
     void fetchStatus();
   }, [fetchStatus]);
 
+  const handleProxyCheck = async () => {
+    setProbing(true);
+    setProbeResult(null);
+    try {
+      const res = await apiFetch('/api/proxy/check', { method: 'POST' });
+      const data = (await res.json().catch(() => null)) as ProxyProbeResult | null;
+      if (!data) {
+        setProbeResult({
+          ok: false,
+          viaProxy: false,
+          latencyMs: 0,
+          error: 'تعذر قراءة نتيجة فحص مسار الخروج.',
+        });
+        return;
+      }
+      setProbeResult(data);
+      void fetchStatus();
+    } catch {
+      setProbeResult({
+        ok: false,
+        viaProxy: false,
+        latencyMs: 0,
+        error: 'تعذر الاتصال بالخادم لتنفيذ فحص مسار الخروج.',
+      });
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const proxy = status?.privacy;
+  const showOpenProxyWarning = Boolean(
+    proxy && proxy.proxyConfigured && !proxy.accessCodeEnabled && proxy.allowedTelegramCount === 0
+  );
+
   return (
     <div className="space-y-10">
       <section className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end">
         <div className="max-w-2xl">
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 text-balance sm:text-3xl">
-            إعداد وتشغيل بوت تيليجرام
+            إعداد البوت والخصوصية وملف البيئة
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-slate-600 sm:text-base">
-            خادم البوت ومحرك الاستخراج الهجين ومشغل البث المصغر (<span className="font-mono" dir="ltr">/watch</span>) جاهزون ويعملون من نفس هذا التطبيق. لا توجد أي حقول لإدخال التوكن في الواجهة لحماية حسابك؛ يُقرأ التوكن حصراً من المتغيرات السرية للخادم.
+            خادم البوت ومحرك الاستخراج ووسيط البث (<span className="font-mono" dir="ltr">/watch</span>) جاهزون ويعملون من نفس هذا التطبيق. يقرأ الخادم ملف <span className="font-mono" dir="ltr">.env</span> تلقائياً عند التشغيل (ولا توجد أي حقول لإدخال التوكنات أو روابط البروكسي داخل الواجهة لحماية أسرارك).
           </p>
         </div>
 
@@ -74,7 +113,7 @@ export function BotSetupView() {
       {status && (
         <section className="grid grid-cols-1 gap-10 lg:grid-cols-2">
           <div>
-            <h2 className="text-base font-bold text-slate-950">حالة الاتصال الحالية</h2>
+            <h2 className="text-base font-bold text-slate-950">حالة بوت تيليجرام</h2>
             <dl className="mt-3 divide-y divide-slate-200 border-t border-b border-slate-200 text-sm">
               <div className="flex items-center justify-between gap-4 py-3">
                 <dt className="text-slate-600">البوت</dt>
@@ -191,12 +230,133 @@ export function BotSetupView() {
         </section>
       )}
 
+      {/* Privacy & outbound proxy status */}
+      {proxy && (
+        <section className="space-y-4 border-t border-slate-200 pt-8">
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+            <div className="max-w-2xl">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-sky-700" aria-hidden="true" />
+                <h2 className="text-base font-bold text-slate-950">الخصوصية وتوجيه البروكسي الخارجي</h2>
+              </div>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600 sm:text-sm">
+                يمرّر وضع الخصوصية البحث والاستخراج والصور المصغرة وبث الفيديو (MP4/HLS) والتحميل عبر الخادم أو البروكسي الخارجي لإخفاء عنوان IP جهازك. لا يفعّل هذا التطبيق VPN على مستوى نظام تشغيل الجهاز؛ وتبقى صفحات الويب الكاملة والروابط الخارجية متصلة مباشرة من جهازك بعد تأكيدك الصريح.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleProxyCheck()}
+              disabled={probing}
+              className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 self-start rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-slate-800 disabled:opacity-60 sm:self-auto"
+            >
+              {probing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              فحص مسار الخروج
+            </button>
+          </div>
+
+          {showOpenProxyWarning && (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm"
+            >
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>
+                تم ضبط بروكسي خارجي دون تفعيل <span className="font-mono" dir="ltr">APP_ACCESS_CODE</span> أو <span className="font-mono" dir="ltr">ALLOWED_TELEGRAM_IDS</span>. يُنصح بتعيين أحدهما لمنع استهلاك رصيد البروكسي من قِبل مستخدمين آخرين.
+              </span>
+            </div>
+          )}
+
+          {probeResult && (
+            <div
+              role="status"
+              className={`rounded-lg border px-4 py-3 text-xs leading-relaxed sm:text-sm ${
+                probeResult.ok
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                  : 'border-red-200 bg-red-50 text-red-900'
+              }`}
+            >
+              {probeResult.ok ? (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <strong className="font-semibold">
+                    {probeResult.viaProxy
+                      ? `الاتصال ناجح عبر البروكسي الخارجي${probeResult.proxyLabel ? ` (${probeResult.proxyLabel})` : ''}`
+                      : 'الاتصال ناجح عبر خادم التطبيق مباشرة (بدون بروكسي خارجي)'}
+                  </strong>
+                  <span aria-hidden="true" className="text-emerald-700/50">·</span>
+                  <span className="font-mono tabular-nums" dir="ltr">{probeResult.latencyMs} ms</span>
+                  {probeResult.exitIp && (
+                    <>
+                      <span aria-hidden="true" className="text-emerald-700/50">·</span>
+                      <span>
+                        عنوان الخروج:{' '}
+                        <strong className="font-mono font-semibold tabular-nums" dir="ltr">
+                          {probeResult.exitIp}
+                        </strong>
+                        {probeResult.masked ? ' (مقنّع لأن رمز الدخول غير مفعّل)' : ''}
+                      </span>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <span>{probeResult.error || 'تعذر إتمام فحص مسار الخروج.'}</span>
+              )}
+            </div>
+          )}
+
+          <dl className="grid grid-cols-1 gap-x-10 border-t border-b border-slate-200 text-sm md:grid-cols-2">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3">
+              <dt className="text-slate-600">ملف <bdi dir="ltr" className="font-mono text-xs">.env</bdi> المحلي</dt>
+              <dd className="text-xs font-semibold text-slate-900">
+                {proxy.envFileLoaded ? 'تم العثور عليه وقراءته تلقائياً' : 'غير موجود (يقرأ متغيرات المنصة)'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3">
+              <dt className="text-slate-600">وضع الخصوصية الافتراضي</dt>
+              <dd className={`text-xs font-semibold ${proxy.privacyModeDefault ? 'text-emerald-700' : 'text-slate-700'}`}>
+                {proxy.privacyModeDefault ? 'مفعّل تلقائياً' : 'متوقف افتراضياً'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3">
+              <dt className="text-slate-600">البروكسي الخارجي</dt>
+              <dd className="text-xs font-semibold text-slate-900 tabular-nums">
+                {proxy.proxyConfigured
+                  ? `مضبوط (${proxy.healthyProxyCount}/${proxy.proxyCount} جاهز${proxy.proxyProtocols.length ? ` · ${proxy.proxyProtocols.join(', ')}` : ''})`
+                  : 'غير مضبوط (وسيط الخادم فقط)'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3">
+              <dt className="text-slate-600">الرجوع المباشر عند فشل الوسيط</dt>
+              <dd className="text-xs font-semibold text-slate-900">
+                {proxy.allowDirectFallback ? 'مسموح' : 'ممنوع تلقائياً (يطلب تأكيدك)'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3 md:border-b-0">
+              <dt className="text-slate-600">رمز حماية الواجهة (APP_ACCESS_CODE)</dt>
+              <dd className="text-xs font-semibold text-slate-900">
+                {proxy.accessCodeEnabled ? 'مفعّل' : 'غير مفعّل'}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-3">
+              <dt className="text-slate-600">مستخدمو تيليجرام المسموحون</dt>
+              <dd className="text-xs font-semibold text-slate-900 tabular-nums">
+                {proxy.allowedTelegramCount > 0 ? `${proxy.allowedTelegramCount} معرّف محدد` : 'مفتوح للجميع'}
+              </dd>
+            </div>
+          </dl>
+        </section>
+      )}
+
       {/* 3-step secure activation checklist */}
       <section className="space-y-4 border-t border-slate-200 pt-8">
         <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
           <span>
-            قبل التفعيل، لا تستخدم التوكن الذي أرسلته في المحادثة؛ ألغِه من <span className="font-mono" dir="ltr">@BotFather</span> وأصدر توكناً جديداً لأن أي شخص يملك التوكن يستطيع التحكم في البوت.
+            قبل التفعيل، لا تستخدم أي توكن تم لصقه في المحادثة سابقاً؛ ألغِه من <span className="font-mono" dir="ltr">@BotFather</span> وأصدر توكناً جديداً. ولا تحفظ أسرارك الحقيقية داخل <span className="font-mono" dir="ltr">.env.example</span> أو داخل الكود؛ فملف <span className="font-mono" dir="ltr">.env</span> مستبعد تلقائياً من Git.
           </span>
         </div>
 
@@ -212,17 +372,17 @@ export function BotSetupView() {
 
           <li className="border-t border-slate-300 pt-4">
             <p className="font-mono text-xs text-sky-700">02</p>
-            <h3 className="mt-1 text-sm font-semibold text-slate-950">إضافته في المتغيرات السرية</h3>
+            <h3 className="mt-1 text-sm font-semibold text-slate-950">تعبئة <bdi dir="ltr" className="font-mono">.env</bdi> أو الأسرار السحابية</h3>
             <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-              من إعدادات التطبيق افتح <strong className="font-semibold text-slate-900">Settings → Secrets</strong> وأضف المتغير <span className="font-mono" dir="ltr">TELEGRAM_BOT_TOKEN</span> بقيمة التوكن الجديد. عند النشر العام يمكن أيضاً تعيين <span className="font-mono" dir="ltr">TELEGRAM_MODE=webhook</span>.
+              محلياً أو على VPS: انسخ <span className="font-mono" dir="ltr">.env.example</span> إلى <span className="font-mono" dir="ltr">.env</span> وضع قيمك (يقرؤها التطبيق تلقائياً عبر <span className="font-mono" dir="ltr">dotenv</span>). وفي Render أو AI Studio: أضفها في <strong className="font-semibold text-slate-900">Environment / Secrets</strong>.
             </p>
           </li>
 
           <li className="border-t border-slate-300 pt-4">
             <p className="font-mono text-xs text-sky-700">03</p>
-            <h3 className="mt-1 text-sm font-semibold text-slate-950">تجربة البوت مباشرة</h3>
+            <h3 className="mt-1 text-sm font-semibold text-slate-950">إعادة التشغيل والفحص</h3>
             <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-              أعد تشغيل الخادم، ثم افتح البوت وأرسل <span className="font-mono" dir="ltr">/start</span> أو أي رابط فيديو أو صفحة ويب. ستظهر أزرار المشاهدة والتحميل (متوسطة / عالية فقط) وتصفح الصفحات تلقائياً.
+              أعد تشغيل الخادم، اضغط «فحص مسار الخروج» أعلاه للتحقق من عنوان الخروج، ثم أرسل <span className="font-mono" dir="ltr">/start</span> أو <span className="font-mono" dir="ltr">/privacy</span> للبوت.
             </p>
           </li>
         </ol>
@@ -230,13 +390,20 @@ export function BotSetupView() {
 
       {/* Environment variables reference */}
       <section className="space-y-3 border-t border-slate-200 pt-8">
-        <h2 className="text-base font-bold text-slate-950">المتغيرات البيئية المدعومة</h2>
+        <div className="max-w-2xl">
+          <h2 className="text-base font-bold text-slate-950">
+            المتغيرات المعرّفة في ملف <bdi dir="ltr" className="font-mono">.env.example</bdi>
+          </h2>
+          <p className="mt-1 text-xs text-slate-600">
+            يتم تحميل هذه المتغيرات تلقائياً من <span className="font-mono" dir="ltr">.env</span> عند بدء التشغيل، مع أولوية لمتغيرات بيئة الاستضافة (Render / AI Studio) إن وُجدت.
+          </p>
+        </div>
         <div className="overflow-x-auto border-t border-b border-slate-200 bg-white">
-          <table className="w-full min-w-[560px] text-right text-sm">
+          <table className="w-full min-w-[600px] text-right text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                 <th className="px-4 py-2.5">اسم المتغير</th>
-                <th className="px-4 py-2.5">الضرورة</th>
+                <th className="px-4 py-2.5">الضرورة / الافتراضي</th>
                 <th className="px-4 py-2.5">الوظيفة</th>
               </tr>
             </thead>
@@ -248,18 +415,53 @@ export function BotSetupView() {
               </tr>
               <tr>
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">TELEGRAM_MODE</td>
-                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري</td>
-                <td className="px-4 py-3 text-slate-600">الافتراضي <span className="font-mono" dir="ltr">polling</span>، أو <span className="font-mono" dir="ltr">webhook</span> للاستضافة السحابية العامة.</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">polling</td>
+                <td className="px-4 py-3 text-slate-600">أو <span className="font-mono" dir="ltr">webhook</span> للاستضافة السحابية العامة مثل Render.</td>
               </tr>
               <tr>
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">PUBLIC_BASE_URL</td>
                 <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري</td>
-                <td className="px-4 py-3 text-slate-600">رابط HTTPS العام لبناء روابط المشغل المصغر <span className="font-mono" dir="ltr">/watch</span> (يأخذ <span className="font-mono" dir="ltr">APP_URL</span> تلقائياً).</td>
+                <td className="px-4 py-3 text-slate-600">رابط HTTPS العام لبناء روابط المشغل المصغر <span className="font-mono" dir="ltr">/watch</span> (يعتمد تلقائياً على <span className="font-mono" dir="ltr">APP_URL</span> أو <span className="font-mono" dir="ltr">RENDER_EXTERNAL_URL</span>).</td>
               </tr>
               <tr>
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">TELEGRAM_WEBHOOK_SECRET</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">تلقائي</td>
+                <td className="px-4 py-3 text-slate-600">رمز سري للتحقق من أن طلبات Webhook واردة فعلياً من تيليجرام.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">PRIVACY_MODE_DEFAULT</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">true</td>
+                <td className="px-4 py-3 text-slate-600">تفعيل تمرير بث الفيديو (MP4/HLS) والصور المصغرة عبر وسيط الخادم تلقائياً.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">ALLOW_DIRECT_FALLBACK</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">false</td>
+                <td className="px-4 py-3 text-slate-600">عند <span className="font-mono" dir="ltr">false</span> يمنع التحويل الصامت للاتصال المباشر عند تعذر البث عبر الوسيط، ويطلب موافقتك أولاً.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">OUTBOUND_PROXY_URL</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري (سري)</td>
+                <td className="px-4 py-3 text-slate-600">رابط بروكسي خارجي (<span className="font-mono" dir="ltr">http / https / socks4 / socks5 / socks5h</span>) لتوجيه جميع اتصالات الخادم و<span className="font-mono" dir="ltr">yt-dlp</span> عبره.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">OUTBOUND_PROXIES_JSON</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري (سري)</td>
+                <td className="px-4 py-3 text-slate-600">مصفوفة JSON لبروكسيات إضافية للتبديل التلقائي عند تعطل البروكسي الرئيسي.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">PROXY_ALLOW_UNRESOLVED_DNS</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">false</td>
+                <td className="px-4 py-3 text-slate-600">يبقي فحص DNS المحلي مفعلاً لحجب العناوين الداخلية حتى مع البروكسي؛ لا تفعّله إلا إذا كانت شبكتك تعتمد على <span className="font-mono" dir="ltr">socks5h</span> لحل النطاقات عن بُعد.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">ALLOWED_TELEGRAM_IDS</td>
                 <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري</td>
-                <td className="px-4 py-3 text-slate-600">رمز سري للتحقق من أن طلبات Webhook واردة فعلياً من تيليجرام (يُولّد تلقائياً عند تركه فارغاً).</td>
+                <td className="px-4 py-3 text-slate-600">معرّفات تيليجرام الرقمية المسموح لها باستخدام البوت مفصولة بفواصل (موصى به مع البروكسي).</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">APP_ACCESS_CODE</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري (سري)</td>
+                <td className="px-4 py-3 text-slate-600">رمز دخول لقفل واجهة الويب ومسارات التطبيق؛ بينما يُوثَّق مشغل تيليجرام المصغر تلقائياً عبر جلسة تيليجرام الموقّعة.</td>
               </tr>
             </tbody>
           </table>

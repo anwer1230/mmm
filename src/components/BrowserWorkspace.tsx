@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ExtractResponse, HistoryEntry, PublicVideoItem } from '../types';
+import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
 import {
   formatDuration,
   formatRelativeTime,
@@ -38,7 +39,7 @@ const SAMPLE_QUERIES = [
   { label: 'site:vimeo.com nature', value: 'site:vimeo.com nature' },
   {
     label: 'فيديو MP4 مباشر',
-    value: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+    value: 'https://www.w3schools.com/html/mov_bbb.mp4',
   },
   {
     label: 'صفحة تحتوي على فيديوهات',
@@ -81,7 +82,19 @@ interface SavedListState {
   typeFilter: ResultTypeFilter;
 }
 
-export function BrowserWorkspace() {
+interface BrowserWorkspaceProps {
+  privacyMode: boolean;
+  allowDirectFallback: boolean;
+  proxyConfigured: boolean;
+  onTogglePrivacyMode: () => void;
+}
+
+export function BrowserWorkspace({
+  privacyMode,
+  allowDirectFallback,
+  proxyConfigured,
+  onTogglePrivacyMode,
+}: BrowserWorkspaceProps) {
   const [inputText, setInputText] = useState('');
   const [preferTranslated, setPreferTranslated] = useState<boolean>(() => loadPreferTranslated());
   const [loading, setLoading] = useState(false);
@@ -167,7 +180,7 @@ export function BrowserWorkspace() {
     setPlaylistPage(0);
 
     try {
-      const response = await fetch('/api/resolve', {
+      const response = await apiFetch('/api/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: trimmed, preferTranslated: usePreferTrans }),
@@ -381,15 +394,29 @@ export function BrowserWorkspace() {
             ))}
           </div>
 
-          <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 select-none">
-            <input
-              type="checkbox"
-              checked={preferTranslated}
-              onChange={togglePreferTranslated}
-              className="h-4 w-4 rounded border-slate-300 accent-sky-700"
-            />
-            <span className="whitespace-nowrap">أولوية النسخ المترجمة</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 shrink-0">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 select-none">
+              <input
+                type="checkbox"
+                checked={preferTranslated}
+                onChange={togglePreferTranslated}
+                className="h-4 w-4 rounded border-slate-300 accent-sky-700"
+              />
+              <span className="whitespace-nowrap">أولوية النسخ المترجمة</span>
+            </label>
+            <label
+              className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 select-none"
+              title="يمرر البحث والصور وبث الفيديو عبر وسيط الخادم لإخفاء عنوان IP جهازك"
+            >
+              <input
+                type="checkbox"
+                checked={privacyMode}
+                onChange={onTogglePrivacyMode}
+                className="h-4 w-4 rounded border-slate-300 accent-sky-700"
+              />
+              <span className="whitespace-nowrap">إخفاء IP عبر الوسيط</span>
+            </label>
+          </div>
         </div>
 
         {error && (
@@ -453,11 +480,16 @@ export function BrowserWorkspace() {
             {/* Primary visual / player stage */}
             <div className="space-y-5 lg:col-span-8">
               {activeAction === 'watch' ? (
-                <MediaPlayer item={selectedItem} autoPlay />
+                <MediaPlayer
+                  item={selectedItem}
+                  autoPlay
+                  privacyMode={privacyMode}
+                  allowDirectFallback={allowDirectFallback}
+                />
               ) : (
                 <div className="relative overflow-hidden rounded-lg">
                   <VideoThumbnail
-                    src={selectedItem.thumbnail}
+                    src={resolveThumbnailSrc(selectedItem, privacyMode)}
                     alt={selectedItem.title}
                     host={selectedItem.host}
                     durationSec={selectedItem.durationSec}
@@ -582,6 +614,16 @@ export function BrowserWorkspace() {
                   <dt className="text-slate-500">جودات التحميل</dt>
                   <dd className="font-medium text-slate-900">متوسطة / عالية فقط</dd>
                 </div>
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-slate-500">مسار البث</dt>
+                  <dd className={`font-medium ${privacyMode ? 'text-emerald-700' : 'text-slate-700'}`}>
+                    {privacyMode
+                      ? proxyConfigured
+                        ? 'عبر وسيط الخادم وبروكسي'
+                        : 'عبر وسيط الخادم'
+                      : 'مباشر'}
+                  </dd>
+                </div>
               </dl>
 
               <div className="mt-5 space-y-2.5 border-t border-slate-200 pt-4">
@@ -630,7 +672,9 @@ export function BrowserWorkspace() {
                     rel="noopener noreferrer"
                     className="flex min-h-[42px] w-full items-center justify-between gap-2 rounded-md px-3.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
                   >
-                    <span className="whitespace-nowrap">فتح الرابط الأصلي في نافذة جديدة</span>
+                    <span className="whitespace-nowrap">
+                      {privacyMode ? 'فتح الرابط الأصلي (خارج الوسيط)' : 'فتح الرابط الأصلي في نافذة جديدة'}
+                    </span>
                     <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
                   </a>
                 )}
@@ -801,7 +845,7 @@ export function BrowserWorkspace() {
                   >
                     <div className="w-full overflow-hidden rounded-lg border border-slate-200">
                       <VideoThumbnail
-                        src={item.thumbnail}
+                        src={resolveThumbnailSrc(item, privacyMode)}
                         alt={item.title}
                         host={item.host}
                         durationSec={item.durationSec}

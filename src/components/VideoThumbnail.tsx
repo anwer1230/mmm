@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Film, Globe, Play } from 'lucide-react';
+import { isProxiedThumbnailUrl } from '../utils/apiClient';
 import { formatDuration, isSafeHttpUrl } from '../utils/format';
 
 interface VideoThumbnailProps {
@@ -22,7 +23,12 @@ export function VideoThumbnail({
   className = 'aspect-video',
 }: VideoThumbnailProps) {
   const [failed, setFailed] = useState(false);
-  const validSrc = isSafeHttpUrl(src) && !failed ? src : null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  const validSrc = (isProxiedThumbnailUrl(src) || isSafeHttpUrl(src)) && !failed ? src : null;
   const duration = formatDuration(durationSec);
 
   return (
