@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ExtractResponse, HistoryEntry, PublicVideoItem } from '../types';
-import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
+import { resolveThumbnailSrc } from '../utils/apiClient';
 import {
   formatDuration,
   formatRelativeTime,
@@ -180,7 +180,7 @@ export function BrowserWorkspace({
     setPlaylistPage(0);
 
     try {
-      const response = await apiFetch('/api/resolve', {
+      const response = await fetch('/api/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: trimmed, preferTranslated: usePreferTrans }),
@@ -278,8 +278,8 @@ export function BrowserWorkspace({
   };
 
   const openListItem = (item: PublicVideoItem) => {
-    // Clicking a webpage result inside search automatically opens & extracts its videos
-    if (!item.isVideo && result?.kind === 'search') {
+    // Clicking a webpage result inside search or a scraped website automatically opens & extracts its videos
+    if (!item.isVideo && (result?.kind === 'search' || result?.kind === 'playlist')) {
       setPreviousSearch({
         result,
         page: safePage,
@@ -704,20 +704,39 @@ export function BrowserWorkspace({
             <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
               <div className="min-w-0">
                 {searchMeta && (
-                  <p className="mb-1 text-xs text-slate-600">
+                  <p className="mb-1 text-xs leading-relaxed text-slate-600 break-words">
                     الاسم بعد التنقية والإصلاح:{' '}
-                    <strong className="font-semibold text-slate-950">{searchMeta.fixedQuery}</strong>
+                    <bdi dir="auto" className="font-semibold text-slate-950">
+                      {searchMeta.fixedQuery}
+                    </bdi>
                     {searchMeta.originalQuery.trim() !== searchMeta.fixedQuery.trim() && (
                       <span className="mr-1.5 text-slate-500">
-                        (الأصل: {searchMeta.originalQuery})
+                        (الأصل: <bdi dir="auto">{searchMeta.originalQuery}</bdi>)
                       </span>
                     )}
                   </p>
                 )}
-                <h2 className="truncate text-xl font-bold text-slate-950">{result.playlist.title}</h2>
+                <h2 className="text-xl font-bold leading-snug text-slate-950 break-words">
+                  {searchMeta ? (
+                    <>
+                      {searchMeta.siteDomain ? (
+                        <>
+                          نتائج «<bdi dir="auto">{searchMeta.fixedQuery}</bdi>» داخل{' '}
+                          <bdi dir="ltr" className="font-mono text-lg">{searchMeta.siteDomain}</bdi>
+                        </>
+                      ) : (
+                        <>
+                          نتائج البحث: <bdi dir="auto">{searchMeta.fixedQuery}</bdi>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <bdi dir="auto">{result.playlist.title}</bdi>
+                  )}
+                </h2>
                 <p className="mt-1 text-xs text-slate-600 tabular-nums">
                   تم العثور على <strong className="font-semibold text-slate-900">{result.playlist.totalCount}</strong>{' '}
-                  {result.kind === 'search' ? 'نتيجة' : 'فيديو'}
+                  {result.kind === 'search' ? 'نتيجة' : typeCounts.video === allListItems.length ? 'فيديو' : 'عنصر'}
                   <span aria-hidden="true" className="mx-1.5">·</span>
                   {methodLabel(result.method)}
                   {searchMeta?.preferTranslated && (
@@ -808,6 +827,16 @@ export function BrowserWorkspace({
               </div>
             )}
           </div>
+
+          {(result.warning || result.playlist.warning) && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>{result.warning || result.playlist.warning}</span>
+            </div>
+          )}
 
           {pagedItems.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-600">
@@ -980,7 +1009,7 @@ export function BrowserWorkspace({
                         onClick={() => void runSmartResolve(entry.query)}
                         className="max-w-md truncate text-right font-medium text-slate-900 hover:text-sky-700"
                       >
-                        {entry.title}
+                        <bdi dir="auto">{entry.title}</bdi>
                       </button>
                     </td>
                     <td className="hidden py-2.5 pl-4 text-xs text-slate-500 sm:table-cell whitespace-nowrap">

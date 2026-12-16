@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import type { MouseEvent } from 'react';
 import Hls from 'hls.js';
 import { AlertCircle, ExternalLink, Globe, Loader2, RefreshCw, Shield, ShieldAlert } from 'lucide-react';
 import type { PublicVideoItem } from '../types';
-import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
+import { resolveThumbnailSrc } from '../utils/apiClient';
 import { isSafeHttpUrl } from '../utils/format';
 
 interface MediaPlayerProps {
@@ -15,9 +16,24 @@ interface MediaPlayerProps {
 
 type StreamMode = 'direct' | 'proxy' | 'iframe';
 
+function openInTelegramIfAvailable(e: MouseEvent<HTMLAnchorElement>, url: string): void {
+  const tgOpen = window.Telegram?.WebApp?.openLink;
+  if (typeof tgOpen === 'function') {
+    e.preventDefault();
+    try {
+      tgOpen(url);
+    } catch {
+      // Fallback: let browser handle if Telegram rejects
+    }
+  }
+}
+
 function chooseInitialMode(target: PublicVideoItem, privacyMode: boolean): StreamMode {
   if (!target.isVideo) return 'iframe';
-  if (target.mediaKind === 'embed' && (!target.streamUrl || target.streamUrl === target.url)) {
+  if (
+    target.mediaKind === 'embed' &&
+    (!target.streamUrl || target.streamUrl === target.url || target.streamUrl === target.embedUrl)
+  ) {
     return 'iframe';
   }
   if (
@@ -50,6 +66,7 @@ export function MediaPlayer({
   const [error, setError] = useState<string | null>(null);
   const [proxyBlockedFallback, setProxyBlockedFallback] = useState(false);
   const [allowIframeOnce, setAllowIframeOnce] = useState(false);
+  const [forceIframeDespiteBlock, setForceIframeDespiteBlock] = useState(false);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -60,6 +77,7 @@ export function MediaPlayer({
     setError(null);
     setProxyBlockedFallback(false);
     setAllowIframeOnce(false);
+    setForceIframeDespiteBlock(false);
     setIframeLoaded(false);
     setRetryNonce(0);
     triedDirectAfterProxyRef.current = false;
@@ -80,7 +98,7 @@ export function MediaPlayer({
     }
 
     setResolving(true);
-    apiFetch(`/api/item/${encodeURIComponent(item.id)}?resolve=1`)
+    fetch(`/api/item/${encodeURIComponent(item.id)}?resolve=1`)
       .then(async (res) => {
         const data = (await res.json().catch(() => null)) as { item?: PublicVideoItem; error?: string } | null;
         if (!res.ok || !data?.item) {
@@ -94,7 +112,7 @@ export function MediaPlayer({
       .catch((err) => {
         if (cancelled) return;
         setError(err instanceof Error ? err.message : 'تعذر تحميل رابط البث.');
-        if (item.mediaKind === 'embed') setStreamMode('iframe');
+        if (item.mediaKind === 'embed' || item.embedUrl) setStreamMode('iframe');
       })
       .finally(() => {
         if (!cancelled) setResolving(false);
@@ -126,6 +144,10 @@ export function MediaPlayer({
         setStreamMode('proxy');
         return;
       }
+      if (resolvedItem.embedUrl) {
+        setStreamMode('iframe');
+        return;
+      }
       setError('تعذر تشغيل هذا الفيديو داخل المشغل. يمكنك فتح الرابط الأصلي في المتصفح الخارجي.');
       return;
     }
@@ -140,7 +162,7 @@ export function MediaPlayer({
         return;
       }
 
-      if (resolvedItem.mediaKind === 'embed') {
+      if (resolvedItem.mediaKind === 'embed' || resolvedItem.embedUrl) {
         setStreamMode('iframe');
         return;
       }
@@ -213,13 +235,29 @@ export function MediaPlayer({
   }, [resolving, streamMode, resolvedItem, autoPlay, retryNonce, privacyMode, allowDirectFallback]);
 
   const safeExternalUrl = isSafeHttpUrl(resolvedItem.url) ? resolvedItem.url : undefined;
+  const safeEmbedUrl =
+    resolvedItem.embedUrl && isSafeHttpUrl(resolvedItem.embedUrl) ? resolvedItem.embedUrl : undefined;
+  const iframeSrc = resolvedItem.isVideo ? safeEmbedUrl || safeExternalUrl : safeExternalUrl;
   const posterSrc = resolveThumbnailSrc(resolvedItem, privacyMode);
   const mutedText = dark ? 'text-slate-400' : 'text-slate-600';
-  const showIframeGate = streamMode === 'iframe' && privacyMode && !allowIframeOnce;
+
+  const isWebpageEmbedBlocked =
+    streamMode === 'iframe' &&
+    !resolvedItem.isVideo &&
+    Boolean(resolvedItem.embedBlocked) &&
+    !forceIframeDespiteBlock;
+
+  const showIframeGate =
+    streamMode === 'iframe' && !isWebpageEmbedBlocked && privacyMode && !allowIframeOnce;
 
   const canTryDirect =
     resolvedItem.isVideo &&
-    Boolean(resolvedItem.streamUrl || safeExternalUrl);
+    Boolean(resolvedItem.streamUrl || safeEmbedUrl || safeExternalUrl);
+
+  const stageSizeClass =
+    !resolvedItem.isVideo && !showIframeGate && !isWebpageEmbedBlocked
+      ? 'h-[66vh] min-h-[380px] max-h-[820px]'
+      : 'aspect-video min-h-[260px]';
 
   const retryViaProxy = () => {
     setError(null);
@@ -231,7 +269,10 @@ export function MediaPlayer({
   const switchToExplicitDirect = () => {
     setError(null);
     setProxyBlockedFallback(false);
-    if (resolvedItem.mediaKind === 'embed' && (!resolvedItem.streamUrl || resolvedItem.streamUrl === resolvedItem.url)) {
+    if (
+      safeEmbedUrl ||
+      (resolvedItem.mediaKind === 'embed' && (!resolvedItem.streamUrl || resolvedItem.streamUrl === resolvedItem.url))
+    ) {
       setAllowIframeOnce(true);
       setStreamMode('iframe');
       return;
@@ -241,41 +282,94 @@ export function MediaPlayer({
 
   return (
     <div className="space-y-3">
-      <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0B0F14]">
+      <div className={`relative w-full overflow-hidden rounded-lg bg-[#0B0F14] ${stageSizeClass}`}>
         {resolving ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-slate-300">
             <Loader2 className="h-7 w-7 animate-spin text-sky-400" aria-hidden="true" />
             <p className="text-sm">جاري تجهيز رابط البث عبر الخادم…</p>
           </div>
+        ) : isWebpageEmbedBlocked ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-950 px-6 py-6 text-center text-slate-200">
+            <Globe className="h-8 w-8 text-sky-400" aria-hidden="true" />
+            <div className="max-w-md space-y-1.5">
+              <p className="text-sm font-semibold text-white">
+                هذا الموقع يمنع العرض داخل إطار مضمّن
+              </p>
+              <p className="text-xs leading-relaxed text-slate-300">
+                يفرض موقع <bdi dir="ltr" className="font-mono text-slate-100">{resolvedItem.host}</bdi> قيداً أمنياً يمنع فتحه داخل نافذة فرعية (<bdi dir="ltr" className="font-mono">X-Frame-Options</bdi>). افتحه مباشرة في المتصفح ليعمل بكامل صفحاته ومشغّلاته.
+              </p>
+            </div>
+            {safeExternalUrl && (
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
+                <a
+                  href={safeExternalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => openInTelegramIfAvailable(e, safeExternalUrl)}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-sky-500 whitespace-nowrap"
+                >
+                  <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  فتح الموقع مباشرة في المتصفح
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIframeLoaded(false);
+                    setForceIframeDespiteBlock(true);
+                    setAllowIframeOnce(true);
+                  }}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 whitespace-nowrap"
+                >
+                  محاولة العرض هنا رغم ذلك
+                </button>
+              </div>
+            )}
+          </div>
         ) : showIframeGate ? (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-950 px-6 text-center text-slate-200">
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-950 px-6 py-6 text-center text-slate-200">
             <ShieldAlert className="h-8 w-8 text-amber-400" aria-hidden="true" />
             <div className="max-w-md space-y-1.5">
               <p className="text-sm font-semibold text-white">
-                تنبيه خصوصية قبل فتح الصفحة الكاملة
+                {resolvedItem.isVideo ? 'تشغيل عبر المشغّل المضمّن للموقع' : 'تنبيه خصوصية قبل فتح الصفحة الكاملة'}
               </p>
               <p className="text-xs leading-relaxed text-slate-300">
-                البحث والصور وبث الفيديو تمر عبر وسيط الخادم، لكن عرض صفحة ويب تفاعلية كاملة (<bdi dir="ltr" className="font-mono text-slate-100">{resolvedItem.host}</bdi>) يتصل مباشرة من جهازك وسيظهر عنوان IP الخاص بك للموقع.
+                البحث والصور وبث الملفات تمر عبر وسيط الخادم، لكن عرض{' '}
+                {resolvedItem.isVideo ? 'مشغّل الفيديو المضمّن' : 'صفحة ويب تفاعلية كاملة'} (
+                <bdi dir="ltr" className="font-mono text-slate-100">{resolvedItem.host}</bdi>) يتصل مباشرة من جهازك وسيظهر عنوان IP الخاص بك للموقع.
               </p>
             </div>
-            {safeExternalUrl ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setIframeLoaded(false);
-                  setAllowIframeOnce(true);
-                }}
-                className="mt-1 inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400"
-              >
-                <Globe className="h-4 w-4 shrink-0" aria-hidden="true" />
-                متابعة وفتح الصفحة (اتصال مباشر من جهازك)
-              </button>
+            {iframeSrc ? (
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIframeLoaded(false);
+                    setAllowIframeOnce(true);
+                  }}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap"
+                >
+                  <Globe className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  {resolvedItem.isVideo ? 'متابعة وتشغيل الفيديو هنا' : 'متابعة وفتح الصفحة هنا'}
+                </button>
+                {safeExternalUrl && (
+                  <a
+                    href={safeExternalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => openInTelegramIfAvailable(e, safeExternalUrl)}
+                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    فتح في المتصفح الخارجي
+                  </a>
+                )}
+              </div>
             ) : (
               <p className="text-xs text-slate-400">الرابط غير صالح للعرض داخل المتصفح.</p>
             )}
           </div>
         ) : streamMode === 'iframe' ? (
-          safeExternalUrl ? (
+          iframeSrc ? (
             <>
               {!iframeLoaded && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-950 text-slate-300">
@@ -283,12 +377,12 @@ export function MediaPlayer({
                 </div>
               )}
               <iframe
-                src={safeExternalUrl}
+                src={iframeSrc}
                 title={resolvedItem.title}
                 referrerPolicy="no-referrer"
-                allow="autoplay; fullscreen; picture-in-picture"
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
                 allowFullScreen
-                sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-presentation allow-popups"
                 onLoad={() => setIframeLoaded(true)}
                 className="h-full w-full border-0 bg-white"
               />
@@ -330,7 +424,7 @@ export function MediaPlayer({
                       ? 'بث عبر وسيط الخادم (IP جهازك مخفي)'
                       : streamMode === 'direct'
                         ? 'اتصال مباشر من جهازك'
-                        : 'عرض مباشر للصفحة (من اتصال جهازك)'}
+                        : 'مشغّل مضمّن (من اتصال جهازك)'}
                   </strong>
                 </span>
               </span>
@@ -346,7 +440,7 @@ export function MediaPlayer({
                       }`}
                     >
                       <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      اتصال مباشر (يظهر IP جهازك)
+                      {safeEmbedUrl ? 'تشغيل عبر المشغّل المضمّن (يظهر IP جهازك)' : 'اتصال مباشر (يظهر IP جهازك)'}
                     </button>
                   )
                 ) : (
@@ -381,9 +475,9 @@ export function MediaPlayer({
             </>
           ) : (
             <span className={mutedText}>
-              {showIframeGate
-                ? 'لم يتم الاتصال بالموقع بعد؛ اضغط للمتابعة المباشرة من جهازك أو افتحه خارجياً.'
-                : 'عرض مباشر للصفحة (من اتصال جهازك). إذا منع الموقع التضمين، استخدم رابط الفتح الخارجي.'}
+              {showIframeGate || isWebpageEmbedBlocked
+                ? 'لم يتم الاتصال بالموقع بعد؛ اختر الفتح داخل الصفحة أو في المتصفح الخارجي.'
+                : 'عرض مباشر للصفحة (من اتصال جهازك). إذا ظهرت فارغة، استخدم زر الفتح الخارجي.'}
             </span>
           )}
         </div>
@@ -393,6 +487,7 @@ export function MediaPlayer({
             href={safeExternalUrl}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => openInTelegramIfAvailable(e, safeExternalUrl)}
             className={`inline-flex min-h-[32px] items-center gap-1.5 font-medium underline-offset-4 hover:underline whitespace-nowrap ${
               dark ? 'text-slate-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
             }`}
@@ -440,8 +535,24 @@ export function MediaPlayer({
                       : 'border-amber-300 bg-white text-amber-950 hover:bg-amber-100/60'
                   }`}
                 >
-                  الاتصال المباشر (يظهر IP جهازك)
+                  {safeEmbedUrl ? 'تشغيل عبر المشغّل المضمّن (يظهر IP جهازك)' : 'الاتصال المباشر (يظهر IP جهازك)'}
                 </button>
+              )}
+              {safeExternalUrl && (
+                <a
+                  href={safeExternalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => openInTelegramIfAvailable(e, safeExternalUrl)}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                    dark
+                      ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                      : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                  }`}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  فتح في المتصفح
+                </a>
               )}
             </div>
           )}

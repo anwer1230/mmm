@@ -8,7 +8,18 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as cheerio from 'cheerio';
 import { mediaCache, toPublicVideoItem } from './cache.ts';
-import { getActiveYtDlpProxyUrl, redactSecretsInText } from './proxy.ts';
+import { getProxyStrict } from './config.ts';
+import {
+  areAllProxiesInCooldown,
+  classifyProxyError,
+  getActiveProxy,
+  getHealthyProxy,
+  getProxyPoolCount,
+  hasOutboundProxyConfigured,
+  markProxyFailure,
+  markProxySuccess,
+  redactSecretsInText,
+} from './proxy.ts';
 import {
   isTranslatedEntry,
   isTranslatedText,
@@ -276,6 +287,7 @@ interface ScrapedCandidate {
   durationSec?: number;
   mediaKind: MediaKind;
   isEmbed?: boolean;
+  isPageCard?: boolean;
 }
 
 function scrapeHtmlVideos(pageUrl: string, html: string): { pageTitle: string; items: ScrapedCandidate[] } {
@@ -291,7 +303,7 @@ function scrapeHtmlVideos(pageUrl: string, html: string): { pageTitle: string; i
   const add = (
     rawUrl: string | undefined,
     title: string | undefined,
-    opts: { thumbnail?: string; durationSec?: number; mediaKind?: MediaKind; isEmbed?: boolean } = {}
+    opts: { thumbnail?: string; durationSec?: number; mediaKind?: MediaKind; isEmbed?: boolean; isPageCard?: boolean } = {}
   ) => {
     if (!rawUrl) return;
     const cleaned = rawUrl.trim().replace(/\\u002F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&');
@@ -306,7 +318,9 @@ function scrapeHtmlVideos(pageUrl: string, html: string): { pageTitle: string; i
       return;
     }
     const finalUrl = resolved.toString();
-    const inferred = opts.mediaKind ?? inferMediaKindFromUrl(finalUrl) ?? (opts.isEmbed ? 'embed' : 'video');
+    const inferred =
+      opts.mediaKind ??
+      (opts.isPageCard ? 'webpage' : inferMediaKindFromUrl(finalUrl) ?? (opts.isEmbed ? 'embed' : 'video'));
     const cleanTitle = (title ?? '').replace(/\s+/g, ' ').trim().slice(0, 140) || titleFromUrl(finalUrl, `فيديو ${byUrl.size + 1}`);
 
     const existing = byUrl.get(finalUrl);
@@ -321,10 +335,11 @@ function scrapeHtmlVideos(pageUrl: string, html: string): { pageTitle: string; i
     byUrl.set(finalUrl, {
       url: finalUrl,
       title: cleanTitle,
-      thumbnail: opts.thumbnail ?? pageThumb,
+      thumbnail: opts.thumbnail ?? (opts.isPageCard ? undefined : pageThumb),
       durationSec: opts.durationSec,
       mediaKind: inferred,
       isEmbed: opts.isEmbed,
+      isPageCard: opts.isPageCard,
     });
   };
 
@@ -463,7 +478,82 @@ function scrapeHtmlVideos(pageUrl: string, html: string): { pageTitle: string; i
     add(candidateUrl, titleFromUrl(candidateUrl, `رابط فيديو مباشر ${byUrl.size + 1}`));
   }
 
+  // 7. Linked video/media page cards (so browsing a video website lists its clickable items)
+  if (byUrl.size < 5) {
+    let pageHost = '';
+    try {
+      pageHost = new URL(pageUrl).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      pageHost = '';
+    }
+    const VIDEO_PATH_RE = /\/(watch|video|videos|video\d+|v|movie|movies|film|films|episode|episodes|series|clip|clips|reel|shorts|play|embed|details|anime|show)\b/i;
+    const IGNORE_PATH_RE = /\/(login|signin|sign-in|signup|sign-up|register|logout|account|profile|settings|privacy|terms|tos|dmca|about|contact|help|faq|support|cookie|cookies|legal|advertise|ads|careers|pricing|subscribe|cart|checkout|tag|tags|category|categories|page)\b/i;
+    let cardCount = 0;
+
+    $('a[href]').each((_, aEl) => {
+      if (cardCount >= 40 || byUrl.size >= MAX_PLAYLIST_ITEMS) return;
+      const $a = $(aEl);
+      if ($a.closest('nav, footer').length > 0) return;
+      const href = ($a.attr('href') || '').trim();
+      if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:')) return;
+
+      let resolved: URL;
+      try {
+        resolved = new URL(href, pageUrl);
+        if (resolved.toString() === pageUrl) return;
+        parseHttpUrlSyntax(resolved.toString());
+      } catch {
+        return;
+      }
+      const pathname = resolved.pathname.toLowerCase();
+      if (pathname === '/' || pathname.length < 3 || IGNORE_PATH_RE.test(pathname)) return;
+      if (/\.(css|js|json|xml|png|jpe?g|gif|webp|svg|ico|pdf|zip|woff2?)$/i.test(pathname)) return;
+
+      const $img = $a.find('img').first();
+      const hasImg = $img.length > 0;
+      const rawThumb =
+        $img.attr('data-src') ||
+        $img.attr('data-lazy-src') ||
+        $img.attr('data-original') ||
+        $img.attr('data-thumb_url') ||
+        $img.attr('src');
+      const thumb = safeThumbnailUrl(rawThumb, pageUrl);
+      const isSameSite = pageHost && resolved.hostname.toLowerCase().replace(/^www\./, '').endsWith(pageHost);
+      const looksLikeVideoPath = VIDEO_PATH_RE.test(pathname) || (isSameSite && hasImg && pathname.split('/').filter(Boolean).length >= 2);
+      if (!looksLikeVideoPath) return;
+
+      const rawTitle = (
+        $a.attr('title') ||
+        $a.attr('aria-label') ||
+        $img.attr('alt') ||
+        $img.attr('title') ||
+        $a.text()
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!rawTitle || rawTitle.length < 3 || /^\d{1,3}:\d{2}(?::\d{2})?$/.test(rawTitle)) return;
+
+      cardCount += 1;
+      add(resolved.toString(), rawTitle, { thumbnail: thumb, mediaKind: 'webpage', isPageCard: true });
+    });
+  }
+
   return { pageTitle: sanitizeAndFixTitle(pageTitle) || pageTitle, items: Array.from(byUrl.values()) };
+}
+
+function isIframeBlockedByHeaders(headers: Headers): boolean {
+  const xfo = (headers.get('x-frame-options') || '').toLowerCase();
+  if (xfo.includes('deny') || xfo.includes('sameorigin')) return true;
+  const csp = (headers.get('content-security-policy') || '').toLowerCase();
+  if (csp.includes('frame-ancestors')) {
+    const match = /frame-ancestors\s+([^;]+)/i.exec(csp);
+    if (match?.[1]) {
+      const directive = match[1].trim();
+      if (directive === '*' || /\s\*(?:\s|$)/.test(directive)) return false;
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function scrapePageForSearch(
@@ -567,6 +657,80 @@ function inferYtDlpMediaKind(info: YtDlpInfo): MediaKind {
   return 'video';
 }
 
+function isYtDlpProxyFailure(res: ExecResult): boolean {
+  if (res.timedOut) return true;
+  const err = res.stderr.toLowerCase();
+  return (
+    err.includes('connection refused') ||
+    err.includes('tunnel connection failed') ||
+    err.includes('proxyerror') ||
+    err.includes('proxy error') ||
+    err.includes('407 proxy authentication') ||
+    err.includes('socks') ||
+    err.includes('timed out') ||
+    err.includes('name or service not known') ||
+    err.includes('temporary failure in name resolution') ||
+    err.includes('eof occurred in violation of protocol') ||
+    err.includes('network is unreachable') ||
+    err.includes('remote end closed connection')
+  );
+}
+
+async function runYtDlpWithProxyFailover(
+  baseArgs: string[],
+  timeoutMs: number,
+  maxStdoutBytes: number,
+  options: { forceDirectServer?: boolean; retryDirectOn403?: boolean; targetArg: string }
+): Promise<{ res: ExecResult; viaProxy: boolean; proxyFallbackUsed: boolean }> {
+  const cmd = engines.ytdlpCmd!;
+  const allowServerFallback = !getProxyStrict();
+  const poolConfigured = !options.forceDirectServer && hasOutboundProxyConfigured();
+  const skipDeadPool = poolConfigured && allowServerFallback && areAllProxiesInCooldown();
+  let proxyFallbackUsed = skipDeadPool;
+
+  if (poolConfigured && !skipDeadPool) {
+    const maxAttempts = Math.min(2, getProxyPoolCount());
+    const tried = new Set<number>();
+    const proxyTimeout = Math.min(timeoutMs, 10_000);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const proxy = allowServerFallback ? getHealthyProxy(tried) : getActiveProxy(tried);
+      if (!proxy) break;
+      tried.add(proxy.id);
+
+      const res = await runCommand(cmd, [...baseArgs, '--proxy', proxy.rawUrl, '--', options.targetArg], proxyTimeout, maxStdoutBytes);
+      if (res.code === 0 && res.stdout.trim()) {
+        markProxySuccess(proxy);
+        return { res, viaProxy: true, proxyFallbackUsed };
+      }
+      if (isYtDlpProxyFailure(res)) {
+        markProxyFailure(proxy, classifyProxyError(res.timedOut ? 'timeout' : res.stderr));
+        continue;
+      }
+      // Proxy connected fine; optionally retry direct if search/video returned 403 on proxy IP
+      if (options.retryDirectOn403 && allowServerFallback && /http error (403|429)/i.test(res.stderr)) {
+        const directRes = await runCommand(cmd, [...baseArgs, '--', options.targetArg], timeoutMs, maxStdoutBytes);
+        if (directRes.code === 0 && directRes.stdout.trim()) {
+          return { res: directRes, viaProxy: false, proxyFallbackUsed: true };
+        }
+      }
+      return { res, viaProxy: true, proxyFallbackUsed };
+    }
+
+    if (!allowServerFallback) {
+      return {
+        res: { code: 1, stdout: '', stderr: 'All configured outbound proxies failed.', timedOut: false },
+        viaProxy: true,
+        proxyFallbackUsed: false,
+      };
+    }
+    proxyFallbackUsed = true;
+  }
+
+  const res = await runCommand(cmd, [...baseArgs, '--', options.targetArg], timeoutMs, maxStdoutBytes);
+  return { res, viaProxy: false, proxyFallbackUsed };
+}
+
 export async function runYtDlpExtract(safeUrl: string, flatPlaylist: boolean): Promise<YtDlpInfo | null> {
   if (!engines.ytdlpCmd) return null;
   const args = [
@@ -579,8 +743,12 @@ export async function runYtDlpExtract(safeUrl: string, flatPlaylist: boolean): P
     '--no-exec',
     '--no-batch-file',
     '--no-cookies-from-browser',
+    '--retries',
+    '1',
+    '--extractor-retries',
+    '1',
     '--socket-timeout',
-    '12',
+    '10',
     '--proto',
     'http,https,m3u8_native',
     '--proto-manifests',
@@ -588,18 +756,16 @@ export async function runYtDlpExtract(safeUrl: string, flatPlaylist: boolean): P
     '--user-agent',
     DEFAULT_USER_AGENT,
   ];
-  const activeProxy = getActiveYtDlpProxyUrl();
-  if (activeProxy) {
-    args.push('--proxy', activeProxy);
-  }
   if (flatPlaylist) {
     args.push('--flat-playlist', '--playlist-end', String(MAX_PLAYLIST_ITEMS));
   } else {
     args.push('--no-playlist', '-f', 'best[ext=mp4]/best[vcodec!=none][acodec!=none]/best');
   }
-  args.push('--', safeUrl);
 
-  const res = await runCommand(engines.ytdlpCmd, args, 22_000, 14 * 1024 * 1024);
+  const { res } = await runYtDlpWithProxyFailover(args, 18_000, 14 * 1024 * 1024, {
+    targetArg: safeUrl,
+    retryDirectOn403: true,
+  });
   if (res.code !== 0 || !res.stdout.trim()) {
     return null;
   }
@@ -619,8 +785,19 @@ export interface YtSearchRawItem {
   translated: boolean;
 }
 
-export async function runYtDlpSearch(targetQuery: string): Promise<YtSearchRawItem[]> {
-  if (!engines.ytdlpCmd || !targetQuery.trim()) return [];
+export interface YtDlpSearchResult {
+  items: YtSearchRawItem[];
+  viaProxy: boolean;
+  proxyFallbackUsed: boolean;
+}
+
+export async function runYtDlpSearch(
+  targetQuery: string,
+  options: { forceDirectServer?: boolean } = {}
+): Promise<YtDlpSearchResult> {
+  if (!engines.ytdlpCmd || !targetQuery.trim()) {
+    return { items: [], viaProxy: false, proxyFallbackUsed: false };
+  }
   const args = [
     ...engines.ytdlpPrefixArgs,
     '--dump-single-json',
@@ -632,18 +809,24 @@ export async function runYtDlpSearch(targetQuery: string): Promise<YtSearchRawIt
     '--no-exec',
     '--no-batch-file',
     '--no-cookies-from-browser',
+    '--retries',
+    '1',
+    '--extractor-retries',
+    '1',
     '--socket-timeout',
-    '10',
+    '8',
     '--user-agent',
     DEFAULT_USER_AGENT,
   ];
-  const activeProxy = getActiveYtDlpProxyUrl();
-  if (activeProxy) {
-    args.push('--proxy', activeProxy);
+  const { res, viaProxy, proxyFallbackUsed } = await runYtDlpWithProxyFailover(
+    args,
+    10_000,
+    8 * 1024 * 1024,
+    { targetArg: targetQuery, forceDirectServer: options.forceDirectServer, retryDirectOn403: true }
+  );
+  if (res.code !== 0 || !res.stdout.trim()) {
+    return { items: [], viaProxy, proxyFallbackUsed };
   }
-  args.push('--', targetQuery);
-  const res = await runCommand(engines.ytdlpCmd, args, 15_000, 8 * 1024 * 1024);
-  if (res.code !== 0 || !res.stdout.trim()) return [];
   try {
     const parsed = JSON.parse(res.stdout.trim()) as YtDlpInfo;
     const entries = Array.isArray(parsed.entries)
@@ -667,9 +850,9 @@ export async function runYtDlpSearch(targetQuery: string): Promise<YtSearchRawIt
         translated: isTranslatedEntry(title, entry),
       });
     }
-    return out;
+    return { items: out, viaProxy, proxyFallbackUsed };
   } catch {
-    return [];
+    return { items: [], viaProxy, proxyFallbackUsed };
   }
 }
 
@@ -855,9 +1038,10 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
   let pageTitle = host;
   let scraped: ScrapedCandidate[] = [];
   let finalPageUrl = safeUrl;
+  let embedBlocked = false;
 
   try {
-    const { response, finalUrl } = await safeFetch(safeUrl, {
+    const { response, finalUrl, proxyFallbackUsed } = await safeFetch(safeUrl, {
       method: 'GET',
       timeoutMs: 12_000,
       headers: {
@@ -865,6 +1049,10 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       },
     });
     finalPageUrl = finalUrl;
+    embedBlocked = isIframeBlockedByHeaders(response.headers);
+    if (proxyFallbackUsed) {
+      scrapeWarning = 'تعذر الوصول عبر البروكسي الصادر، فتم فتح الصفحة عبر اتصال الخادم المباشر.';
+    }
 
     const ctKind = inferMediaKindFromContentType(response.headers.get('content-type'));
     if (ctKind) {
@@ -904,15 +1092,20 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       }
     }
   } catch (err) {
-    if (err instanceof UrlValidationError) {
+    // Only block invalid URL syntax or private/local network redirects (400).
+    // For network/502/413 scrape errors on a valid public URL, always fall through to webpage fallback.
+    if (err instanceof UrlValidationError && err.statusCode === 400) {
       throw err;
     }
-    scrapeWarning = 'تعذر قراءة محتوى الصفحة تلقائياً (قد يتطلب الموقع تشغيل JavaScript أو يمنع الفحص). يمكنك فتحه مباشرة كمتصفح.';
+    scrapeWarning =
+      err instanceof UrlValidationError && err.message.includes('البروكسي')
+        ? `${err.message} يمكنك فتح الموقع مباشرة من المتصفح أدناه.`
+        : 'تعذر قراءة محتوى الصفحة تلقائياً (قد يتطلب الموقع تشغيل JavaScript أو يمنع الفحص). يمكنك فتحه مباشرة كمتصفح.';
   }
 
   const finalHost = new URL(finalPageUrl).hostname.replace(/^www\./, '');
 
-  if (scraped.length === 1) {
+  if (scraped.length === 1 && !scraped[0].isPageCard) {
     const only = scraped[0];
     const isDirectStream = only.mediaKind === 'mp4' || only.mediaKind === 'hls' || only.mediaKind === 'dash' || only.mediaKind === 'video';
     const cleanOnlyTitle = sanitizeAndFixTitle(only.title) || only.title;
@@ -925,6 +1118,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       isVideo: false,
       translated: isTranslatedText(pageTitle),
       mediaKind: 'webpage',
+      embedBlocked,
       method: 'html-scrape',
     });
     const item = mediaCache.saveVideo({
@@ -932,6 +1126,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       url: only.url,
       streamUrl: isDirectStream ? only.url : undefined,
       streamResolvedAt: isDirectStream ? Date.now() : undefined,
+      embedUrl: only.isEmbed ? only.url : undefined,
       referer: finalPageUrl,
       thumbnail: only.thumbnail,
       durationSec: only.durationSec,
@@ -946,12 +1141,13 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       method: 'html-scrape',
       sourceUrl: safeUrl,
       host: finalHost,
+      warning: scrapeWarning,
       siteItem: toPublicVideoItem(siteItem, true),
       item: toPublicVideoItem(item, isDirectStream),
     };
   }
 
-  if (scraped.length > 1) {
+  if (scraped.length >= 1) {
     const cleanPageTitle = sanitizeAndFixTitle(pageTitle) || `فيديوهات من ${finalHost}`;
     const siteItem = mediaCache.saveVideo({
       title: cleanPageTitle,
@@ -962,6 +1158,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       isVideo: false,
       translated: isTranslatedText(cleanPageTitle),
       mediaKind: 'webpage',
+      embedBlocked,
       method: 'html-scrape',
     });
     const playlist = mediaCache.savePlaylist({
@@ -972,23 +1169,27 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       itemIds: [],
       totalCount: 0,
       siteItemId: siteItem.id,
+      warning: scrapeWarning,
     });
 
     const savedItems: VideoItem[] = scraped.slice(0, MAX_PLAYLIST_ITEMS).map((cand, idx) => {
-      const isDirectStream = cand.mediaKind === 'mp4' || cand.mediaKind === 'hls' || cand.mediaKind === 'dash' || cand.mediaKind === 'video';
+      const isDirectStream =
+        !cand.isPageCard &&
+        (cand.mediaKind === 'mp4' || cand.mediaKind === 'hls' || cand.mediaKind === 'dash' || cand.mediaKind === 'video');
       const cleanCandTitle = sanitizeAndFixTitle(cand.title) || cand.title;
       const saved = mediaCache.saveVideo({
         title: cleanCandTitle,
         url: cand.url,
         streamUrl: isDirectStream ? cand.url : undefined,
         streamResolvedAt: isDirectStream ? Date.now() : undefined,
+        embedUrl: cand.isEmbed ? cand.url : undefined,
         referer: finalPageUrl,
         thumbnail: cand.thumbnail,
         durationSec: cand.durationSec,
         host: new URL(cand.url).hostname.replace(/^www\./, ''),
-        isVideo: true,
+        isVideo: !cand.isPageCard,
         translated: isTranslatedText(cleanCandTitle),
-        mediaKind: cand.mediaKind,
+        mediaKind: cand.isPageCard ? 'webpage' : cand.mediaKind,
         method: 'html-scrape',
         playlistId: playlist.id,
         playlistIndex: idx,
@@ -1004,6 +1205,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
       method: 'html-scrape',
       sourceUrl: safeUrl,
       host: finalHost,
+      warning: scrapeWarning,
       siteItem: publicSite,
       playlist: {
         id: playlist.id,
@@ -1011,6 +1213,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
         totalCount: playlist.totalCount,
         watchPath: `/watch?list=${encodeURIComponent(playlist.id)}`,
         siteItem: publicSite,
+        warning: scrapeWarning,
         items: savedItems.map((it) => toPublicVideoItem(it, false)),
       },
     };
@@ -1026,6 +1229,7 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
     host: finalHost,
     isVideo: false,
     mediaKind: 'webpage',
+    embedBlocked,
     method,
   });
 
@@ -1037,6 +1241,53 @@ export async function extractUrl(rawUrl: string): Promise<ExtractResponse> {
     warning: scrapeWarning,
     item: toPublicVideoItem(fallbackItem, true),
   };
+}
+
+function deriveKnownEmbedUrl(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+    if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+      const v =
+        u.searchParams.get('v') ||
+        /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/.exec(u.pathname)?.[1];
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) {
+        return `https://www.youtube-nocookie.com/embed/${v}?rel=0`;
+      }
+    }
+    if (host === 'youtu.be') {
+      const v = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) {
+        return `https://www.youtube-nocookie.com/embed/${v}?rel=0`;
+      }
+    }
+    if (host === 'vimeo.com') {
+      const id = /^\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/)?(\d{5,16})/.exec(u.pathname)?.[1];
+      if (id) return `https://player.vimeo.com/video/${id}`;
+    }
+    if (host === 'dailymotion.com' || host === 'dai.ly') {
+      const id =
+        host === 'dai.ly'
+          ? u.pathname.replace(/^\/+/, '').split('/')[0]
+          : /^\/(?:video|embed\/video)\/([A-Za-z0-9]{5,20})/.exec(u.pathname)?.[1];
+      if (id) return `https://www.dailymotion.com/embed/video/${encodeURIComponent(id)}`;
+    }
+    if (host === 'ok.ru') {
+      const id = /^\/(?:video|videoembed|live)\/(\d{5,20})/.exec(u.pathname)?.[1];
+      if (id) return `https://ok.ru/videoembed/${id}`;
+    }
+    if (host === 'streamable.com') {
+      const id = /^\/(?:e\/)?([A-Za-z0-9]{4,16})/.exec(u.pathname)?.[1];
+      if (id) return `https://streamable.com/e/${id}`;
+    }
+    if (host === 'archive.org') {
+      const id = /^\/(?:details|embed)\/([^/?#]+)/.exec(u.pathname)?.[1];
+      if (id) return `https://archive.org/embed/${encodeURIComponent(id)}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 export async function resolveStreamForItem(item: VideoItem): Promise<VideoItem> {
@@ -1052,6 +1303,8 @@ export async function resolveStreamForItem(item: VideoItem): Promise<VideoItem> 
       }) ?? item
     );
   }
+
+  const knownEmbed = item.embedUrl || deriveKnownEmbedUrl(item.url);
 
   if (item.streamUrl && item.streamResolvedAt && Date.now() - item.streamResolvedAt < STREAM_CACHE_TTL_MS) {
     return item;
@@ -1072,6 +1325,7 @@ export async function resolveStreamForItem(item: VideoItem): Promise<VideoItem> 
         return (
           mediaCache.updateVideo(item.id, {
             streamUrl: verified,
+            embedUrl: knownEmbed,
             streamResolvedAt: Date.now(),
             title:
               item.title.startsWith('فيديو ') && info.title
@@ -1086,7 +1340,18 @@ export async function resolveStreamForItem(item: VideoItem): Promise<VideoItem> 
       }
     }
   } catch {
-    // Fall back to existing URL below
+    // Fall back to embed or existing URL below
+  }
+
+  if (knownEmbed) {
+    return (
+      mediaCache.updateVideo(item.id, {
+        streamUrl: knownEmbed,
+        embedUrl: knownEmbed,
+        mediaKind: 'embed',
+        streamResolvedAt: Date.now(),
+      }) ?? item
+    );
   }
 
   return (
@@ -1276,13 +1541,10 @@ export async function downloadItemFile(
         // Ignore unsafe referer
       }
     }
-    const activeProxy = getActiveYtDlpProxyUrl();
-    if (activeProxy) {
-      args.push('--proxy', activeProxy);
-    }
-    args.push('--', safeUrl);
-
-    const res = await runCommand(engines.ytdlpCmd, args, 120_000, 64_000);
+    const { res } = await runYtDlpWithProxyFailover(args, 120_000, 64_000, {
+      targetArg: safeUrl,
+      retryDirectOn403: true,
+    });
     const files = await fs.readdir(jobDir);
     const downloadedName =
       files.find((f) => f === 'media.mp4') ??

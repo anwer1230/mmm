@@ -1,13 +1,11 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, Menu, X } from 'lucide-react';
-import { AccessGate } from './components/AccessGate';
 import { AuditView } from './components/AuditView';
 import { BotSetupView } from './components/BotSetupView';
 import { BrowserWorkspace } from './components/BrowserWorkspace';
 import { FixedCodeView } from './components/FixedCodeView';
 import { WatchMiniApp } from './components/WatchMiniApp';
-import type { AuthStatus, NavTab } from './types';
-import { setSessionToken, subscribeUnauthorized } from './utils/apiClient';
+import type { NavTab, PublicAppConfig } from './types';
 
 const PRIVACY_PREF_KEY = 'anwer_media_privacy_mode_v1';
 
@@ -34,76 +32,25 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('browser');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [authReady, setAuthReady] = useState(false);
-  const [requiresAuth, setRequiresAuth] = useState(false);
-  const [authenticated, setAuthenticated] = useState(true);
-  const [checkingTelegram, setCheckingTelegram] = useState(false);
-
   const [privacyMode, setPrivacyMode] = useState<boolean>(() => readSavedPrivacyPref() ?? true);
   const [allowDirectFallback, setAllowDirectFallback] = useState(false);
   const [proxyConfigured, setProxyConfigured] = useState(false);
 
   useEffect(() => {
-    const unsubscribe = subscribeUnauthorized(() => {
-      setRequiresAuth(true);
-      setAuthenticated(false);
-    });
-    return unsubscribe;
-  }, []);
-
-  useEffect(() => {
     let cancelled = false;
-
-    const bootstrapAuth = async () => {
-      try {
-        const res = await fetch('/api/auth/status');
-        const data = (await res.json().catch(() => null)) as AuthStatus | null;
-        if (cancelled) return;
-
-        if (res.ok && data) {
-          setRequiresAuth(Boolean(data.requiresAuth));
-          setAllowDirectFallback(Boolean(data.privacy?.allowDirectFallback));
-          setProxyConfigured(Boolean(data.privacy?.proxyConfigured));
-          if (readSavedPrivacyPref() === null && typeof data.privacy?.defaultEnabled === 'boolean') {
-            setPrivacyMode(data.privacy.defaultEnabled);
-          }
-
-          if (data.requiresAuth && !data.authenticated) {
-            setAuthenticated(false);
-            const initData = window.Telegram?.WebApp?.initData?.trim();
-            if (initData) {
-              setCheckingTelegram(true);
-              setAuthReady(true);
-              try {
-                const tgRes = await fetch('/api/auth/telegram', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ initData }),
-                });
-                const tgData = (await tgRes.json().catch(() => null)) as { token?: string } | null;
-                if (!cancelled && tgRes.ok && tgData?.token) {
-                  setSessionToken(tgData.token);
-                  setAuthenticated(true);
-                }
-              } catch {
-                // Fall back to access code form
-              } finally {
-                if (!cancelled) setCheckingTelegram(false);
-              }
-              return;
-            }
-          } else {
-            setAuthenticated(true);
-          }
+    fetch('/api/config')
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as PublicAppConfig | null;
+        if (cancelled || !res.ok || !data?.privacy) return;
+        setAllowDirectFallback(Boolean(data.privacy.allowDirectFallback));
+        setProxyConfigured(Boolean(data.privacy.proxyConfigured));
+        if (readSavedPrivacyPref() === null && typeof data.privacy.defaultEnabled === 'boolean') {
+          setPrivacyMode(data.privacy.defaultEnabled);
         }
-      } catch {
-        // Keep shell responsive; protected calls will still trigger 401 gate if locked
-      } finally {
-        if (!cancelled) setAuthReady(true);
-      }
-    };
-
-    void bootstrapAuth();
+      })
+      .catch(() => {
+        // Keep default privacy preferences
+      });
     return () => {
       cancelled = true;
     };
@@ -120,20 +67,6 @@ export default function App() {
       return next;
     });
   };
-
-  if (!authReady) {
-    return <div className={isWatchRoute ? 'min-h-screen bg-[#0B0F14]' : 'min-h-screen bg-slate-50'} />;
-  }
-
-  if (requiresAuth && !authenticated) {
-    return (
-      <AccessGate
-        dark={isWatchRoute}
-        checkingTelegram={checkingTelegram}
-        onAuthenticated={() => setAuthenticated(true)}
-      />
-    );
-  }
 
   if (isWatchRoute) {
     return (

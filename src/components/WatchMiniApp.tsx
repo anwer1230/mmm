@@ -11,7 +11,7 @@ import {
   Play,
 } from 'lucide-react';
 import type { ExtractResponse, PublicVideoItem, SearchMeta } from '../types';
-import { apiFetch, resolveThumbnailSrc } from '../utils/apiClient';
+import { resolveThumbnailSrc } from '../utils/apiClient';
 import { formatDuration, isSafeHttpUrl, mediaKindLabel } from '../utils/format';
 import { DownloadQualityPicker } from './DownloadQualityPicker';
 import { MediaPlayer } from './MediaPlayer';
@@ -74,7 +74,7 @@ export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppP
     const load = async () => {
       try {
         if (itemId) {
-          const res = await apiFetch(`/api/item/${encodeURIComponent(itemId)}?resolve=1`);
+          const res = await fetch(`/api/item/${encodeURIComponent(itemId)}?resolve=1`);
           const data = (await res.json().catch(() => null)) as { item?: PublicVideoItem; error?: string } | null;
           if (!res.ok || !data?.item) {
             throw new Error(data?.error || 'انتهت صلاحية الجلسة، أعد إرسال الرابط للبوت.');
@@ -87,7 +87,7 @@ export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppP
         }
 
         if (listId) {
-          const res = await apiFetch(`/api/playlist/${encodeURIComponent(listId)}`);
+          const res = await fetch(`/api/playlist/${encodeURIComponent(listId)}`);
           const data = (await res.json().catch(() => null)) as { playlist?: PlaylistPayload; error?: string } | null;
           if (!res.ok || !data?.playlist) {
             throw new Error(data?.error || 'انتهت صلاحية القائمة، أعد إرسال رابط الموقع للبوت.');
@@ -124,11 +124,11 @@ export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppP
   };
 
   const openFromPlaylist = async (target: PublicVideoItem) => {
-    if (!target.isVideo && playlist?.searchMeta) {
+    if (!target.isVideo && playlist) {
       setLoading(true);
       setError(null);
       try {
-        const res = await apiFetch('/api/extract', {
+        const res = await fetch('/api/extract', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: target.url }),
@@ -266,6 +266,13 @@ export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppP
                   href={item.url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) => {
+                    const tgOpen = window.Telegram?.WebApp?.openLink;
+                    if (typeof tgOpen === 'function') {
+                      e.preventDefault();
+                      try { tgOpen(item.url); } catch {}
+                    }
+                  }}
                   className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-5 text-sm font-medium text-slate-100 whitespace-nowrap transition-colors hover:bg-slate-800"
                 >
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
@@ -289,9 +296,11 @@ export function WatchMiniApp({ privacyMode, allowDirectFallback }: WatchMiniAppP
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="min-w-0">
-                <h1 className="truncate text-lg font-bold text-white">{playlist.title}</h1>
+                <h1 className="text-lg font-bold text-white break-words">
+                  <bdi dir="auto">{playlist.title}</bdi>
+                </h1>
                 <p className="mt-1 text-xs text-slate-400 tabular-nums">
-                  {playlist.totalCount} {playlist.searchMeta ? 'نتيجة' : 'فيديو'} · صفحة {safePage + 1} من {totalPages}
+                  {playlist.totalCount} {playlist.searchMeta ? 'نتيجة' : 'عنصر'} · صفحة {safePage + 1} من {totalPages}
                 </p>
               </div>
               {playlist.siteItem && (

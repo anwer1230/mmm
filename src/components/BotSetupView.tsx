@@ -10,7 +10,6 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { BotRuntimeStatus, ProxyProbeResult } from '../types';
-import { apiFetch } from '../utils/apiClient';
 
 export function BotSetupView() {
   const [status, setStatus] = useState<BotRuntimeStatus | null>(null);
@@ -23,7 +22,7 @@ export function BotSetupView() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/bot/status');
+      const res = await fetch('/api/bot/status');
       const data = (await res.json().catch(() => null)) as BotRuntimeStatus | null;
       if (!res.ok || !data) throw new Error('تعذر قراءة حالة الخادم.');
       setStatus(data);
@@ -42,7 +41,7 @@ export function BotSetupView() {
     setProbing(true);
     setProbeResult(null);
     try {
-      const res = await apiFetch('/api/proxy/check', { method: 'POST' });
+      const res = await fetch('/api/proxy/check', { method: 'POST' });
       const data = (await res.json().catch(() => null)) as ProxyProbeResult | null;
       if (!data) {
         setProbeResult({
@@ -68,9 +67,6 @@ export function BotSetupView() {
   };
 
   const proxy = status?.privacy;
-  const showOpenProxyWarning = Boolean(
-    proxy && proxy.proxyConfigured && !proxy.accessCodeEnabled && proxy.allowedTelegramCount === 0
-  );
 
   return (
     <div className="space-y-10">
@@ -259,15 +255,20 @@ export function BotSetupView() {
             </button>
           </div>
 
-          {showOpenProxyWarning && (
+          {proxy.proxyConfigWarning && (
             <div
               role="alert"
-              className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm"
+              className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm"
             >
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-              <span>
-                تم ضبط بروكسي خارجي دون تفعيل <span className="font-mono" dir="ltr">APP_ACCESS_CODE</span> أو <span className="font-mono" dir="ltr">ALLOWED_TELEGRAM_IDS</span>. يُنصح بتعيين أحدهما لمنع استهلاك رصيد البروكسي من قِبل مستخدمين آخرين.
-              </span>
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>{proxy.proxyConfigWarning}</span>
+            </div>
+          )}
+
+          {proxy.proxyConfigured && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-950 sm:text-sm">
+              ملاحظة: التطبيق والبوت مفتوحان للجميع، لذا يتشارك جميع المستخدمين نفس البروكسي الخارجي المضبوط.
+              {!proxy.proxyStrict && ' عند تعطل البروكسي يرجع الخادم تلقائياً إلى اتصاله المباشر (ويبقى IP جهازك مخفياً) حتى لا يتوقف البحث.'}
             </div>
           )}
 
@@ -297,7 +298,7 @@ export function BotSetupView() {
                         <strong className="font-mono font-semibold tabular-nums" dir="ltr">
                           {probeResult.exitIp}
                         </strong>
-                        {probeResult.masked ? ' (مقنّع لأن رمز الدخول غير مفعّل)' : ''}
+                        {probeResult.masked ? ' (مقنّع جزئياً للخصوصية)' : ''}
                       </span>
                     </>
                   )}
@@ -330,21 +331,15 @@ export function BotSetupView() {
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3">
-              <dt className="text-slate-600">الرجوع المباشر عند فشل الوسيط</dt>
+              <dt className="text-slate-600">الرجوع المباشر من جهازك</dt>
               <dd className="text-xs font-semibold text-slate-900">
                 {proxy.allowDirectFallback ? 'مسموح' : 'ممنوع تلقائياً (يطلب تأكيدك)'}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 py-3 md:border-b-0">
-              <dt className="text-slate-600">رمز حماية الواجهة (APP_ACCESS_CODE)</dt>
+            <div className="flex items-center justify-between gap-4 py-3 md:col-span-2">
+              <dt className="text-slate-600">التعامل مع تعطل البروكسي الصادر (<bdi dir="ltr" className="font-mono text-xs">PROXY_STRICT</bdi>)</dt>
               <dd className="text-xs font-semibold text-slate-900">
-                {proxy.accessCodeEnabled ? 'مفعّل' : 'غير مفعّل'}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between gap-4 py-3">
-              <dt className="text-slate-600">مستخدمو تيليجرام المسموحون</dt>
-              <dd className="text-xs font-semibold text-slate-900 tabular-nums">
-                {proxy.allowedTelegramCount > 0 ? `${proxy.allowedTelegramCount} معرّف محدد` : 'مفتوح للجميع'}
+                {proxy.proxyStrict ? 'توقف صارم عند التعطل' : 'رجوع تلقائي لاتصال الخادم المباشر (IP جهازك يبقى مخفياً)'}
               </dd>
             </div>
           </dl>
@@ -449,19 +444,14 @@ export function BotSetupView() {
                 <td className="px-4 py-3 text-slate-600">مصفوفة JSON لبروكسيات إضافية للتبديل التلقائي عند تعطل البروكسي الرئيسي.</td>
               </tr>
               <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">PROXY_STRICT</td>
+                <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">false</td>
+                <td className="px-4 py-3 text-slate-600">عند <span className="font-mono" dir="ltr">false</span> يرجع الخادم تلقائياً لاتصاله المباشر إذا تعطل البروكسي الخارجي (ويظل IP جهازك مخفياً). اجعله <span className="font-mono" dir="ltr">true</span> فقط إذا أردت إيقاف الطلبات عند تعطل البروكسي.</td>
+              </tr>
+              <tr>
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">PROXY_ALLOW_UNRESOLVED_DNS</td>
                 <td className="px-4 py-3 text-slate-600 whitespace-nowrap font-mono text-xs" dir="ltr">false</td>
                 <td className="px-4 py-3 text-slate-600">يبقي فحص DNS المحلي مفعلاً لحجب العناوين الداخلية حتى مع البروكسي؛ لا تفعّله إلا إذا كانت شبكتك تعتمد على <span className="font-mono" dir="ltr">socks5h</span> لحل النطاقات عن بُعد.</td>
-              </tr>
-              <tr>
-                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">ALLOWED_TELEGRAM_IDS</td>
-                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري</td>
-                <td className="px-4 py-3 text-slate-600">معرّفات تيليجرام الرقمية المسموح لها باستخدام البوت مفصولة بفواصل (موصى به مع البروكسي).</td>
-              </tr>
-              <tr>
-                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">APP_ACCESS_CODE</td>
-                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">اختياري (سري)</td>
-                <td className="px-4 py-3 text-slate-600">رمز دخول لقفل واجهة الويب ومسارات التطبيق؛ بينما يُوثَّق مشغل تيليجرام المصغر تلقائياً عبر جلسة تيليجرام الموقّعة.</td>
               </tr>
             </tbody>
           </table>

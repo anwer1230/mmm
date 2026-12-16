@@ -19,15 +19,15 @@ services:
         value: "true"
       - key: ALLOW_DIRECT_FALLBACK
         value: "false"
+      - key: PROXY_STRICT
+        value: "false"
       - key: PROXY_ALLOW_UNRESOLVED_DNS
         value: "false"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
-      # Optional secrets — add these in Render -> Environment when needed:
-      # - OUTBOUND_PROXY_URL       (e.g. socks5h://user:pass@proxy-host:1080)
-      # - OUTBOUND_PROXIES_JSON    (JSON array of backup proxies for failover)
-      # - ALLOWED_TELEGRAM_IDS     (comma-separated numeric Telegram user IDs)
-      # - APP_ACCESS_CODE          (passcode to lock the web UI & /api/* routes)
+      # Optional secrets — leave UNSET unless you own a real working proxy (never copy example URLs):
+      # - OUTBOUND_PROXY_URL       (real proxy only, e.g. socks5h or http)
+      # - OUTBOUND_PROXIES_JSON    (JSON array of backup real proxies for failover)
       # - PUBLIC_BASE_URL          (only if you attach a custom domain; defaults to RENDER_EXTERNAL_URL)

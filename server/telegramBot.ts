@@ -2,7 +2,7 @@ import { Bot, InlineKeyboard, InputFile, webhookCallback } from 'grammy';
 import type { Context } from 'grammy';
 import type { RequestHandler } from 'express';
 import { CACHE_TTL_MS, mediaCache } from './cache.ts';
-import { getPrivacyModeDefault, isTelegramUserAllowed } from './config.ts';
+import { getPrivacyModeDefault } from './config.ts';
 import {
   MAX_CONCURRENT_DOWNLOADS,
   MAX_PLAYLIST_ITEMS,
@@ -12,7 +12,7 @@ import {
   formatDuration,
   getEngineInfo,
 } from './extractor.ts';
-import { getPrivacyRuntimeStatus, redactSecretsInText } from './proxy.ts';
+import { describeProxyFailureAr, getPrivacyRuntimeStatus, redactSecretsInText } from './proxy.ts';
 import {
   parseSmartInput,
   sanitizeAndFixTitle,
@@ -24,7 +24,6 @@ import {
   escapeHtml,
   isValidId,
   parseHttpUrlSyntax,
-  signProxyToken,
   timingSafeEqualStr,
 } from './security.ts';
 import type { BotRuntimeStatus, Quality, VideoItem } from './types.ts';
@@ -268,6 +267,9 @@ class TelegramBotManager {
       }
     } else {
       this.buildOpenUrlButton(kb, 'فتح وتصفح الموقع بالكامل', watchUrl, isPrivate);
+      if (isPrivate && item.url.startsWith('https://')) {
+        kb.row().url('فتح مباشر في المتصفح الخارجي', item.url);
+      }
       kb.row().text('محاولة تحميل كفيديو', `dlm|${item.id}${backSuffix}`);
     }
 
@@ -283,12 +285,15 @@ class TelegramBotManager {
     const metaLine = `\n<code>${escapeHtml(metaParts.join(' · '))}</code>`;
 
     const privacy = getPrivacyRuntimeStatus();
-    const routeHint = privacy.proxyConfigured
-      ? 'وسيط الخادم + البروكسي الصادر'
-      : 'وسيط الخادم';
+    const routeHint =
+      privacy.proxyConfigured && privacy.healthyProxyCount > 0
+        ? 'وسيط الخادم + البروكسي الصادر'
+        : 'وسيط الخادم';
     const promptLine = item.isVideo
       ? `اختر <b>مشاهدة</b> للبث عبر ${routeHint} أو <b>تحميل</b> (جودة متوسطة أو عالية فقط):`
-      : 'الموقع جاهز للفتح. <i>ملاحظة: البحث والتحميل وبث الفيديو تمر عبر الخادم، أما تصفح الصفحة الكاملة فيتم من اتصال جهازك مع تنبيه قبل الفتح.</i>';
+      : item.embedBlocked
+        ? 'هذا الموقع يمنع العرض داخل إطار مضمّن، لذا يمكنك فتحه مباشرة عبر زر <b>فتح مباشر في المتصفح الخارجي</b> أدناه.'
+        : 'الموقع جاهز للفتح. <i>ملاحظة: البحث والتحميل وبث الفيديو تمر عبر الخادم، أما تصفح الصفحة الكاملة فيتم من اتصال جهازك.</i>';
 
     return {
       text: `<b>${escapeHtml(item.title.slice(0, 180))}</b>${metaLine}\n\n${promptLine}`,
@@ -364,6 +369,7 @@ class TelegramBotManager {
       kb.text('العودة إلى نتائج البحث', `pl|${parentBack.playlistId}|${parentBack.page}`);
     }
 
+    const warningLine = playlist.warning ? `\n\n<i>ملاحظة: ${escapeHtml(playlist.warning)}</i>` : '';
     let text: string;
     if (isSearch && playlist.searchMeta) {
       const { fixedQuery, siteDomain, preferTranslated } = playlist.searchMeta;
@@ -374,19 +380,21 @@ class TelegramBotManager {
       if (items.length === 0) {
         text =
           `الاسم بعد التنقية والإصلاح: <b>${escapeHtml(fixedQuery)}</b>\n` +
-          `${scopeLine}\n\nلم يتم العثور على نتائج مطابقة.`;
+          `${scopeLine}\n\nلم يتم العثور على نتائج مطابقة.${warningLine}`;
       } else {
         text =
           `الاسم بعد التنقية والإصلاح: <b>${escapeHtml(fixedQuery)}</b>\n` +
           `${scopeLine} · ${orderNote}\n` +
           `تم العثور على <b>${items.length}</b> نتيجة (صفحة ${safePage + 1} من ${totalPages}).\n` +
-          `اختر أي نتيجة لفتحها وعرض خيارات المشاهدة أو التحميل:`;
+          `اختر أي نتيجة لفتحها وعرض خيارات المشاهدة أو التحميل:${warningLine}`;
       }
     } else {
+      const videoCount = items.filter((it) => it.isVideo).length;
+      const countLabel = videoCount === items.length ? `<b>${items.length}</b> فيديو` : `<b>${items.length}</b> عنصر`;
       text =
         `<b>${escapeHtml(playlist.title.slice(0, 160))}</b>\n` +
-        `تم فتح الموقع واستخراج <b>${items.length}</b> فيديو (صفحة ${safePage + 1} من ${totalPages}).\n` +
-        `تصفح الموقع بالكامل أو اضغط على أي فيديو للمشاهدة أو التحميل:`;
+        `تم فتح الموقع واستخراج ${countLabel} (صفحة ${safePage + 1} من ${totalPages}).\n` +
+        `تصفح الموقع بالكامل أو اضغط على أي عنصر لفتحه والمشاهدة أو التحميل:${warningLine}`;
     }
 
     return { text, keyboard: kb };
@@ -464,45 +472,26 @@ class TelegramBotManager {
 
       await this.safeEditHtml(ctx, chatId, messageId, 'لم يتمكن البوت من استخراج محتوى من هذا الرابط.');
     } catch (err) {
-      if (err instanceof UrlValidationError) {
+      if (err instanceof UrlValidationError && err.statusCode === 400) {
         await this.safeEditHtml(ctx, chatId, messageId, escapeHtml(err.message));
         return;
       }
       const kb = new InlineKeyboard();
-      this.buildOpenUrlButton(kb, 'فتح الرابط في المتصفح', rawUrl, isPrivate);
+      if (rawUrl.startsWith('https://') || rawUrl.startsWith('http://')) {
+        kb.url('فتح الرابط مباشرة في المتصفح', rawUrl);
+      }
       if (parentBack) {
         kb.row().text('العودة إلى القائمة', `pl|${parentBack.playlistId}|${parentBack.page}`);
       }
-      await this.safeEditHtml(
-        ctx,
-        chatId,
-        messageId,
-        'تعذر فحص هذا الرابط تلقائياً. يمكنك فتحه مباشرة في المتصفح:',
-        kb
-      );
+      const reason =
+        err instanceof UrlValidationError
+          ? `${err.message}\nيمكنك محاولة فتحه مباشرة في المتصفح:`
+          : 'تعذر فحص هذا الرابط تلقائياً. يمكنك فتحه مباشرة في المتصفح:';
+      await this.safeEditHtml(ctx, chatId, messageId, escapeHtml(reason), kb);
     }
   }
 
   private registerHandlers(bot: Bot): void {
-    // Enforce optional ALLOWED_TELEGRAM_IDS allowlist so a private proxy cannot be abused
-    bot.use(async (ctx, next) => {
-      const userId = ctx.from?.id;
-      if (!isTelegramUserAllowed(userId)) {
-        if (ctx.callbackQuery) {
-          await ctx.answerCallbackQuery({ text: 'غير مصرح لك باستخدام هذا البوت الخاص.', show_alert: true }).catch(() => undefined);
-        } else if (ctx.message) {
-          await ctx
-            .reply(
-              `هذا البوت مقيد بالمستخدمين المصرّح لهم فقط.\nمعرّف حسابك (User ID): <code>${escapeHtml(String(userId ?? 'غير معروف'))}</code>`,
-              { parse_mode: 'HTML' }
-            )
-            .catch(() => undefined);
-        }
-        return;
-      }
-      await next();
-    });
-
     const welcomeText =
       '<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n' +
       '• <b>اكتب اسم أي مقطع أو فيلم:</b> مثل <code>فلم انسبشن مترجمم</code> — سأصحح الاسم تلقائياً وأبحث في <b>جميع المواقع والمنصات</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n' +
@@ -532,15 +521,25 @@ class TelegramBotManager {
       }
       const status = getPrivacyRuntimeStatus();
       const proxyLine = status.proxyConfigured
-        ? `البروكسي الصادر: <b>مفعّل</b> (${status.proxyCount} خادم · ${escapeHtml(status.proxyProtocols.join(', ').toUpperCase())})`
+        ? `البروكسي الصادر: <b>${status.healthyProxyCount}/${status.proxyCount} جاهز</b> (${escapeHtml(status.proxyProtocols.join(', ').toUpperCase())})`
         : 'البروكسي الصادر: <b>غير مضبوط</b> (تمر الطلبات عبر IP الخادم نفسه)';
+      const strictLine = status.proxyStrict
+        ? 'عند تعطل البروكسي: <b>توقف صارم (PROXY_STRICT=true)</b>'
+        : 'عند تعطل البروكسي: <b>رجوع تلقائي لاتصال الخادم المباشر</b>';
+      const warnParts: string[] = [];
+      if (status.proxyConfigWarning) warnParts.push(`• ${status.proxyConfigWarning}`);
+      if (status.lastFailureReason) {
+        warnParts.push(`• آخر حالة فشل للبروكسي: ${describeProxyFailureAr(status.lastFailureReason as never)}`);
+      }
+      const warnBlock = warnParts.length ? `\n\n<i>تنبيه:\n${escapeHtml(warnParts.join('\n'))}</i>` : '';
       await ctx.reply(
         `<b>حالة الخصوصية والوسيط</b>\n\n` +
           `• وضع الخصوصية الافتراضي: <b>${enabled ? 'مفعّل' : 'متوقف'}</b>\n` +
           `• ${proxyLine}\n` +
-          `• حماية الرجوع المباشر: <b>${status.allowDirectFallback ? 'يسمح بالرجوع المباشر' : 'صارمة (لا رجوع تلقائي)'}</b>\n\n` +
-          `تمر عمليات البحث والفحص والتحميل وبث الفيديو والصور المصغّرة تلقائياً عبر الخادم لإخفاء عنوان IP جهازك. ` +
-          `أما فتح صفحات الويب الكاملة خارجياً فيتطلب VPN على جهازك لإخفاء IP الهاتف.`,
+          `• ${strictLine}\n` +
+          `• حماية الرجوع المباشر من جهازك: <b>${status.allowDirectFallback ? 'مسموح' : 'يطلب تأكيدك أولاً'}</b>` +
+          `${warnBlock}\n\n` +
+          `تمر عمليات البحث والفحص والتحميل وبث الفيديو والصور المصغّرة تلقائياً عبر الخادم لإخفاء عنوان IP جهازك.`,
         { parse_mode: 'HTML' }
       );
     });
@@ -720,8 +719,8 @@ class TelegramBotManager {
             ? { playlistId: parts[2], page: Number.parseInt(parts[3], 10) || 0 }
             : undefined;
 
-        // If the selected search result is a webpage, open and extract all videos inside it automatically
-        if (!item.isVideo && (item.method === 'search-all' || item.method === 'search-site')) {
+        // If the selected search/website item is a webpage link, open and extract all videos inside it automatically
+        if (!item.isVideo && (item.method === 'search-all' || item.method === 'search-site' || item.method === 'html-scrape')) {
           await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, 'جاري فتح الصفحة وفحص الفيديوهات بداخلها...');
           await this.openAndExtractIntoMessage(ctx, msg.chat.id, msg.message_id, item.url, isPrivate, playlistCtx);
           return;
@@ -795,11 +794,10 @@ class TelegramBotManager {
             const kb = new InlineKeyboard();
             const base = this.getBaseUrl();
             if (base && base.startsWith('https://')) {
-              const dlToken = signProxyToken(`item:${item.id}`, '', CACHE_TTL_MS, 'media');
               const privacySuffix = this.getPrivacyMode(ctx.from?.id) ? '' : '&privacy=0';
               kb.url(
                 'تحميل عبر المتصفح',
-                `${base}/api/download/${encodeURIComponent(item.id)}?quality=${quality}&t=${encodeURIComponent(dlToken)}`
+                `${base}/api/download/${encodeURIComponent(item.id)}?quality=${quality}`
               ).row();
               this.buildOpenUrlButton(
                 kb,

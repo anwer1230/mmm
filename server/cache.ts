@@ -131,6 +131,8 @@ export function toPublicVideoItem(item: VideoItem, includeStream = false): Publi
     isVideo: item.isVideo,
     translated: Boolean(item.translated),
     mediaKind: item.mediaKind,
+    embedUrl: item.embedUrl,
+    embedBlocked: item.embedBlocked,
     method: item.method,
     playlistId: item.playlistId,
     playlistIndex: item.playlistIndex,

@@ -7,18 +7,18 @@ export const FIXED_BOT_PY = String.raw`"""
   - فتح الدومينات المباشرة (مثل example.com) وعرض «فتح وتصفح الموقع بالكامل» مع استخراج الفيديوهات
   - أولوية النسخ المترجمة تلقائياً (prefer_translated) مع الأمر /translated وزر تبديل مباشر
   - وضع الخصوصية والوسيط: تمرير بث الفيديو والصور عبر الخادم (/stream و /thumb)، ودعم بروكسي خارجي
-    (OUTBOUND_PROXY_URL)، وقائمة معرّفات تيليجرام المسموحة (ALLOWED_TELEGRAM_IDS)، والأمر /privacy.
+    (OUTBOUND_PROXY_URL)، والأمر /privacy.
   - جميع إصلاحات الأمان والثبات: HTML مهرب، asyncio.to_thread، حماية الشبكة الداخلية، hls.js،
     تقسيم الصفحات، زر الرجوع للقائمة، مجلدات مؤقتة مستقلة، وخيارا التحميل (متوسطة / عالية فقط).
 
 انسخ ملف .env.example إلى .env واضبط المتغيرات داخله (يُقرأ تلقائياً عبر python-dotenv):
   BOT_TOKEN (أو TELEGRAM_BOT_TOKEN) : التوكن الجديد من @BotFather
   BASE_URL (أو PUBLIC_BASE_URL)     : رابط الخدمة العام بصيغة HTTPS مثل https://your-service.onrender.com
-  OUTBOUND_PROXY_URL                : رابط بروكسي اختياري (http/https/socks4/socks5/socks5h)
+  OUTBOUND_PROXY_URL                : رابط بروكسي حقيقي اختياري (اتركه فارغاً إن لم تمتلك واحداً)
+  PROXY_STRICT                      : false افتراضياً (عند false يعود للاتصال عبر IP الخادم عند تعطل البروكسي)
   PRIVACY_MODE_DEFAULT              : true افتراضياً
   ALLOW_DIRECT_FALLBACK             : false افتراضياً
   PROXY_ALLOW_UNRESOLVED_DNS        : false افتراضياً
-  ALLOWED_TELEGRAM_IDS              : معرّفات تيليجرام المسموحة مفصولة بفواصل (اختياري)
   PORT                              : رقم المنفذ (اختياري، الافتراضي 8080)
 """
 
@@ -79,19 +79,44 @@ BASE_URL = (
     or ""
 ).strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
-OUTBOUND_PROXY_URL = os.environ.get("OUTBOUND_PROXY_URL", "").strip()
+_RAW_PROXY_URL = os.environ.get("OUTBOUND_PROXY_URL", "").strip().strip('"').strip("'").strip()
+PROXY_STRICT = _env_bool("PROXY_STRICT", False)
 PRIVACY_MODE_DEFAULT = _env_bool("PRIVACY_MODE_DEFAULT", True)
 ALLOW_DIRECT_FALLBACK = _env_bool("ALLOW_DIRECT_FALLBACK", False)
 PROXY_ALLOW_UNRESOLVED_DNS = _env_bool("PROXY_ALLOW_UNRESOLVED_DNS", False)
-ALLOWED_TELEGRAM_IDS = {
-    int(part)
-    for part in re.split(r"[\s,;]+", os.environ.get("ALLOWED_TELEGRAM_IDS", "").strip())
-    if part.isdigit()
-}
 _PROXY_HMAC_KEY = os.urandom(32)
 _SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
-if OUTBOUND_PROXY_URL and urllib.parse.urlparse(OUTBOUND_PROXY_URL).scheme.lower() not in _SUPPORTED_PROXY_SCHEMES:
-    OUTBOUND_PROXY_URL = ""
+_PLACEHOLDER_PROXY_HOSTS = {
+    "example.com", "example.org", "example.net", "proxy.example.com",
+    "proxy-host", "your-proxy", "your-proxy-host", "proxy.local", "host", "none", "null", "اختياري",
+}
+
+
+def _parse_valid_proxy(raw: str) -> tuple[str, str | None]:
+    if not raw or raw.lower() in ("none", "null", "false", "off", "اختياري", "-"):
+        return "", None
+    low = raw.lower()
+    if any(tok in low for tok in ("my_proxy", "change_me", "replace_me", "ضع_")) or ("<" in raw and ">" in raw):
+        return "", "تم تجاهل قيمة OUTBOUND_PROXY_URL لأنها قيمة تجريبية غير حقيقية."
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() not in _SUPPORTED_PROXY_SCHEMES or not parsed.hostname:
+        return "", "تم تجاهل OUTBOUND_PROXY_URL لأن صيغته أو بروتوكوله غير صالح."
+    host = parsed.hostname.lower().strip("[]")
+    if host in _PLACEHOLDER_PROXY_HOSTS or host.endswith((".example.com", ".example.org", ".example.net", ".invalid", ".test", ".example")):
+        return "", "تم تجاهل OUTBOUND_PROXY_URL لأن اسم المضيف تجريبي (مثل example.com)."
+    is_ip = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    creds = f"{(parsed.username or '').lower()}:{(parsed.password or '').lower()}"
+    if not is_ip and creds in ("username:password", "user:pass", "user:password"):
+        return "", "تم تجاهل OUTBOUND_PROXY_URL لأن بيانات الدخول تجريبية."
+    return raw, None
+
+
+OUTBOUND_PROXY_URL, PROXY_CONFIG_WARNING = _parse_valid_proxy(_RAW_PROXY_URL)
 
 CACHE_TTL_SECONDS = 30 * 60
 MAX_CACHE_ITEMS = 1500
@@ -235,12 +260,6 @@ def redact_secrets(text: str) -> str:
     return cleaned
 
 
-def is_user_allowed(user_id: int | None) -> bool:
-    if not ALLOWED_TELEGRAM_IDS:
-        return True
-    return user_id in ALLOWED_TELEGRAM_IDS
-
-
 def sign_proxy_token(url: str, scope: str = "thumb", ttl_sec: int = CACHE_TTL_SECONDS) -> str:
     payload = json.dumps({"u": url, "s": scope, "e": int(time.time()) + ttl_sec}, separators=(",", ":")).encode("utf-8")
     encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
@@ -285,14 +304,39 @@ def safe_get(
                 headers[k] = v
     proxies = get_proxy_dict()
     for _ in range(max_redirects + 1):
-        resp = requests.get(
-            current,
-            headers=headers,
-            proxies=proxies,
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        )
+        try:
+            resp = requests.get(
+                current,
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+            if resp.status_code == 407 and proxies and not PROXY_STRICT:
+                resp.close()
+                proxies = None
+                resp = requests.get(
+                    current,
+                    headers=headers,
+                    proxies=None,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+        except requests.RequestException:
+            if proxies and not PROXY_STRICT:
+                proxies = None
+                resp = requests.get(
+                    current,
+                    headers=headers,
+                    proxies=None,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            else:
+                raise
         if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
             next_url = urllib.parse.urljoin(current, resp.headers["Location"])
             resp.close()
@@ -328,11 +372,14 @@ def sanitize_and_fix_title(raw_text: str) -> str:
     if not raw_text:
         return ""
     text = unicodedata.normalize("NFKC", raw_text)
-    text = re.sub(r"[\[\]\(\)\{\}_|*~` + '`' + String.raw`^#]+", " ", text)
+    text = re.sub(r"[\[\]\(\)\{\}_|*~` + '`' + String.raw`^#\"«»“”‘’]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     fixed_words = []
-    for w in text.split():
+    for raw_w in text.split():
+        w = raw_w.strip("'")
+        if not w:
+            continue
         lw = w.lower()
         if lw in COMMON_FIXES:
             fixed_words.append(COMMON_FIXES[lw])
@@ -596,7 +643,9 @@ def search_across_all_websites(query: str, prefer_translated: bool = True) -> tu
     """البحث عن المقطع في جميع مواقع الإنترنت مع إعطاء الأولوية للنسخ المترجمة"""
     fixed_query = sanitize_and_fix_title(query)
     has_trans_word = is_translated_text(fixed_query)
-    queries_to_run = [fixed_query] if (has_trans_word or not prefer_translated) else [f"{fixed_query} مترجم", fixed_query]
+    has_arabic = bool(re.search(r"[\u0600-\u06FF]", fixed_query))
+    trans_suffix = "مترجم" if has_arabic else "arabic subtitles"
+    queries_to_run = [fixed_query] if (has_trans_word or not prefer_translated) else [f"{fixed_query} {trans_suffix}", fixed_query]
 
     results: list[dict] = []
     seen_urls: set[str] = set()
@@ -608,58 +657,72 @@ def search_across_all_websites(query: str, prefer_translated: bool = True) -> tu
         seen_urls.add(u)
         results.append(item)
 
-    with DDGS(proxy=OUTBOUND_PROXY_URL or None) as ddgs:
-        # 1. البحث في الفيديوهات عبر كافة المواقع
-        for q in queries_to_run:
-            try:
-                for v in ddgs.videos(q, max_results=10):
-                    v_url = v.get("content") or v.get("embed_url")
-                    v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
-                    publisher = v.get("publisher") or urllib.parse.urlparse(v_url or "").netloc
-                    add_result({
-                        "title": f"[{publisher}] {v_title}",
-                        "url": v_url,
-                        "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
-                        "is_video": True,
-                    })
-            except Exception:
-                pass
+    proxy_attempts: list[str | None] = [OUTBOUND_PROXY_URL, None] if (OUTBOUND_PROXY_URL and not PROXY_STRICT) else [OUTBOUND_PROXY_URL or None]
 
-        # 2. البحث في صفحات المواقع العامة (أفلام، حلقات، مواقع بث مباشرة)
-        for q in queries_to_run:
-            try:
-                for r in ddgs.text(f"{q} مشاهدة وتحميل", max_results=8):
-                    page_url = r.get("href")
-                    page_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
-                    domain = urllib.parse.urlparse(page_url or "").netloc
-                    add_result({
-                        "title": f"[{domain}] {page_title}",
-                        "url": page_url,
-                        "translated": is_translated_text(f"{page_title} {r.get('body', '')}"),
-                        "is_video": False,
-                    })
-            except Exception:
-                pass
+    for proxy_arg in proxy_attempts:
+        before = len(results)
+        try:
+            with DDGS(proxy=proxy_arg) as ddgs:
+                for q in queries_to_run:
+                    try:
+                        for v in ddgs.videos(q, max_results=10):
+                            v_url = v.get("content") or v.get("embed_url")
+                            v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
+                            publisher = v.get("publisher") or urllib.parse.urlparse(v_url or "").netloc
+                            add_result({
+                                "title": f"[{publisher}] {v_title}",
+                                "url": v_url,
+                                "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
+                                "is_video": True,
+                            })
+                    except Exception:
+                        pass
+
+                for q in queries_to_run:
+                    web_q = f"{q} مشاهدة وتحميل" if has_arabic else q
+                    try:
+                        for r in ddgs.text(web_q, max_results=8):
+                            page_url = r.get("href")
+                            page_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
+                            domain = urllib.parse.urlparse(page_url or "").netloc
+                            add_result({
+                                "title": f"[{domain}] {page_title}",
+                                "url": page_url,
+                                "translated": is_translated_text(f"{page_title} {r.get('body', '')}"),
+                                "is_video": False,
+                            })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if len(results) > before:
+            break
 
     # 3. بحث إضافي عبر yt-dlp (ytsearch15)
-    ydl_opts = apply_ydl_proxy({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10})
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        for q in queries_to_run:
-            try:
-                info = ydl.extract_info(f"ytsearch15:{q}", download=False)
-                for e in (info.get("entries") or []):
-                    if not e:
-                        continue
-                    v_url = normalize_entry_url(e, "https://www.youtube.com")
-                    v_title = sanitize_and_fix_title(e.get("title") or "مقطع بدون عنوان")
-                    add_result({
-                        "title": f"[YouTube] {v_title}",
-                        "url": v_url,
-                        "translated": is_translated_entry(v_title, e),
-                        "is_video": True,
-                    })
-            except Exception:
-                continue
+    for proxy_arg in proxy_attempts:
+        before = len(results)
+        ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10}
+        if proxy_arg:
+            ydl_opts["proxy"] = proxy_arg
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            for q in queries_to_run:
+                try:
+                    info = ydl.extract_info(f"ytsearch15:{q}", download=False)
+                    for e in (info.get("entries") or []):
+                        if not e:
+                            continue
+                        v_url = normalize_entry_url(e, "https://www.youtube.com")
+                        v_title = sanitize_and_fix_title(e.get("title") or "مقطع بدون عنوان")
+                        add_result({
+                            "title": f"[YouTube] {v_title}",
+                            "url": v_url,
+                            "translated": is_translated_entry(v_title, e),
+                            "is_video": True,
+                        })
+                except Exception:
+                    continue
+        if len(results) > before:
+            break
 
     if prefer_translated:
         results.sort(key=lambda x: (not x["translated"], not x["is_video"]))
@@ -687,40 +750,48 @@ def search_videos_smart(query: str, site_url: str | None = None, prefer_translat
         host = clean_domain(urllib.parse.urlparse(url).netloc)
         return host == domain or host.endswith(f".{domain}")
 
-    with DDGS(proxy=OUTBOUND_PROXY_URL or None) as ddgs:
-        for term in search_terms:
-            try:
-                for v in ddgs.videos(f"site:{domain} {term}", max_results=10):
-                    v_url = v.get("content") or v.get("embed_url") or ""
-                    if not v_url or v_url in seen_urls or not matches_domain(v_url):
-                        continue
-                    v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
-                    seen_urls.add(v_url)
-                    results.append({
-                        "title": v_title,
-                        "url": v_url,
-                        "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
-                        "is_video": True,
-                    })
-            except Exception:
-                pass
+    proxy_attempts: list[str | None] = [OUTBOUND_PROXY_URL, None] if (OUTBOUND_PROXY_URL and not PROXY_STRICT) else [OUTBOUND_PROXY_URL or None]
+    for proxy_arg in proxy_attempts:
+        before = len(results)
+        try:
+            with DDGS(proxy=proxy_arg) as ddgs:
+                for term in search_terms:
+                    try:
+                        for v in ddgs.videos(f"site:{domain} {term}", max_results=10):
+                            v_url = v.get("content") or v.get("embed_url") or ""
+                            if not v_url or v_url in seen_urls or not matches_domain(v_url):
+                                continue
+                            v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
+                            seen_urls.add(v_url)
+                            results.append({
+                                "title": v_title,
+                                "url": v_url,
+                                "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
+                                "is_video": True,
+                            })
+                    except Exception:
+                        pass
 
-        for term in search_terms:
-            try:
-                for r in ddgs.text(f"site:{domain} {term}", max_results=6):
-                    p_url = r.get("href") or ""
-                    if not p_url or p_url in seen_urls or not matches_domain(p_url):
-                        continue
-                    p_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
-                    seen_urls.add(p_url)
-                    results.append({
-                        "title": p_title,
-                        "url": p_url,
-                        "translated": is_translated_text(f"{p_title} {r.get('body', '')}"),
-                        "is_video": False,
-                    })
-            except Exception:
-                pass
+                for term in search_terms:
+                    try:
+                        for r in ddgs.text(f"site:{domain} {term}", max_results=6):
+                            p_url = r.get("href") or ""
+                            if not p_url or p_url in seen_urls or not matches_domain(p_url):
+                                continue
+                            p_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
+                            seen_urls.add(p_url)
+                            results.append({
+                                "title": p_title,
+                                "url": p_url,
+                                "translated": is_translated_text(f"{p_title} {r.get('body', '')}"),
+                                "is_video": False,
+                            })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if len(results) > before:
+            break
 
     ydl_opts = apply_ydl_proxy({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10})
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1083,24 +1154,7 @@ async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_ba
     await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
-async def _reject_if_unauthorized(update: Update) -> bool:
-    user = update.effective_user
-    user_id = user.id if user else None
-    if is_user_allowed(user_id):
-        return False
-    if update.callback_query:
-        await update.callback_query.answer("غير مصرح لك باستخدام هذا البوت الخاص.", show_alert=True)
-    elif update.message:
-        await update.message.reply_text(
-            f"هذا البوت مقيد بالمستخدمين المصرّح لهم فقط.\nمعرّف حسابك (User ID): <code>{html.escape(str(user_id or 'غير معروف'))}</code>",
-            parse_mode="HTML",
-        )
-    return True
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await _reject_if_unauthorized(update):
-        return
     await update.message.reply_text(
         "<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n"
         "• <b>اكتب اسم أي مقطع أو فيلم:</b> سأصحح الاسم تلقائياً وأبحث في <b>كل المواقع كافة</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n"
@@ -1112,8 +1166,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def privacy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await _reject_if_unauthorized(update):
-        return
     arg = (context.args[0].strip().lower() if context.args else "")
     enabled = context.user_data.get("privacy_mode", PRIVACY_MODE_DEFAULT)
     if arg in ("on", "1", "تفعيل"):
@@ -1133,8 +1185,6 @@ async def privacy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def toggle_translated_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await _reject_if_unauthorized(update):
-        return
     current = context.user_data.get("prefer_translated", True)
     context.user_data["prefer_translated"] = not current
     state = "تفعيل" if not current else "إيقاف"
@@ -1142,8 +1192,6 @@ async def toggle_translated_cmd(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await _reject_if_unauthorized(update):
-        return
     raw_text = (update.message.text or "").strip()
     if not raw_text:
         return
@@ -1211,8 +1259,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await _reject_if_unauthorized(update):
-        return
     query = update.callback_query
     await query.answer()
     if query.data == "noop":

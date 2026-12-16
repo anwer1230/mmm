@@ -34,6 +34,8 @@ export interface PublicVideoItem {
   isVideo: boolean;
   translated: boolean;
   mediaKind: MediaKind;
+  embedUrl?: string;
+  embedBlocked?: boolean;
   method: ExtractionMethod;
   playlistId?: string;
   playlistIndex?: number;
@@ -47,6 +49,7 @@ export interface PublicPlaylist {
   watchPath: string;
   siteItem?: PublicVideoItem;
   searchMeta?: SearchMeta;
+  warning?: string;
   items: PublicVideoItem[];
 }
 
@@ -64,14 +67,17 @@ export interface ExtractResponse {
 export interface PrivacyRuntimeStatus {
   privacyModeDefault: boolean;
   allowDirectFallback: boolean;
+  proxyStrict: boolean;
   envFileLoaded: boolean;
   proxyConfigured: boolean;
   proxyCount: number;
   proxyProtocols: string[];
   activeProxyLabel: string | null;
   healthyProxyCount: number;
-  accessCodeEnabled: boolean;
-  allowedTelegramCount: number;
+  ignoredProxyCount: number;
+  proxyConfigWarning: string | null;
+  lastFailureReason: string | null;
+  lastFailureAt: number | null;
   lastProbe: {
     ok: boolean;
     checkedAt: number;
@@ -111,9 +117,7 @@ export interface BotRuntimeStatus {
   privacy: PrivacyRuntimeStatus;
 }
 
-export interface AuthStatus {
-  requiresAuth: boolean;
-  authenticated: boolean;
+export interface PublicAppConfig {
   privacy: {
     defaultEnabled: boolean;
     allowDirectFallback: boolean;
@@ -126,10 +130,14 @@ export interface AuthStatus {
 export interface ProxyProbeResult {
   ok: boolean;
   viaProxy: boolean;
+  proxyConfigured?: boolean;
+  proxyStrict?: boolean;
+  proxyFallbackAvailable?: boolean;
   proxyLabel?: string | null;
   latencyMs: number;
   exitIp?: string | null;
   masked?: boolean;
+  proxyConfigWarning?: string | null;
   error?: string;
 }
 
@@ -168,6 +176,7 @@ declare global {
         ready: () => void;
         expand: () => void;
         close: () => void;
+        openLink?: (url: string, options?: { try_instant_view?: boolean }) => void;
         colorScheme?: 'light' | 'dark';
         initData?: string;
         platform?: string;

@@ -7,11 +7,10 @@ import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
 import { mediaCache, toPublicVideoItem } from './server/cache.ts';
 import {
-  getAccessCode,
   getAllowDirectFallback,
   getPrivacyModeDefault,
+  getProxyStrict,
   isEnvFilePresent,
-  isTelegramUserAllowed,
   loadEnvFile,
 } from './server/config.ts';
 import {
@@ -23,6 +22,7 @@ import {
 } from './server/extractor.ts';
 import {
   getPrivacyRuntimeStatus,
+  getProxyConfigWarning,
   maskIpAddress,
   recordProxyProbe,
   redactSecretsInText,
@@ -40,11 +40,7 @@ import {
   readLimitedText,
   safeFetch,
   signProxyToken,
-  signSessionToken,
-  verifyAccessCode,
   verifyProxyToken,
-  verifySessionToken,
-  verifyTelegramInitData,
 } from './server/security.ts';
 import { telegramBot } from './server/telegramBot.ts';
 
@@ -153,6 +149,7 @@ async function streamUpstreamMedia(
   }
 
   const ctHeader = response.headers.get('content-type');
+  const ctLower = (ctHeader ?? '').toLowerCase();
   const isHls =
     inferMediaKindFromContentType(ctHeader) === 'hls' || /\.m3u8(\?|$)/i.test(finalUrl);
 
@@ -165,6 +162,14 @@ async function streamUpstreamMedia(
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Anwer-Route', viaProxy ? 'server-proxy' : 'server-relay');
     res.send(rewritten);
+    return;
+  }
+
+  if (ctLower.includes('text/html') || ctLower.includes('application/xhtml+xml')) {
+    await response.body?.cancel().catch(() => undefined);
+    res.status(422).json({
+      error: 'أعاد المصدر صفحة ويب بدلاً من ملف فيديو مباشر.',
+    });
     return;
   }
 
@@ -234,54 +239,20 @@ async function bootstrap(): Promise<void> {
     message: 'تم تجاوز عدد طلبات الصور المصغّرة المسموحة.',
   });
 
-  const authLimiter = createRateLimiter({
-    windowMs: 60_000,
-    max: 15,
-    message: 'عدد محاولات التحقق كبير جداً. يرجى الانتظار دقيقة واحدة.',
-  });
-
   const probeLimiter = createRateLimiter({
     windowMs: 60_000,
     max: 10,
     message: 'تم تجاوز عدد محاولات فحص الاتصال في الدقيقة.',
   });
 
-  const extractBearerSession = (req: express.Request) => {
-    const authHeader = req.header('authorization') ?? '';
-    if (!authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.slice(7).trim();
-    return verifySessionToken(token);
-  };
-
-  const requireApiAuth: express.RequestHandler = (req, res, next) => {
-    const accessCode = getAccessCode();
-    if (!accessCode) {
-      next();
-      return;
-    }
-    const session = extractBearerSession(req);
-    if (!session) {
-      res.status(401).json({ error: 'يلزم إدخال رمز الدخول للوصول إلى هذه الخدمة.' });
-      return;
-    }
-    next();
-  };
-
-  const loginSchema = z.object({ code: z.string().min(1).max(256) });
-  const tgAuthSchema = z.object({ initData: z.string().min(10).max(8192) });
-
-  // Health & public auth/privacy bootstrap status (never exposes secrets)
+  // Health & public read-only privacy defaults (never exposes secrets)
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/status', (req, res) => {
-    const requiresAuth = getAccessCode() !== null;
-    const authenticated = !requiresAuth || extractBearerSession(req) !== null;
+  app.get('/api/config', (_req, res) => {
     const privacy = getPrivacyRuntimeStatus();
     res.json({
-      requiresAuth,
-      authenticated,
       privacy: {
         defaultEnabled: getPrivacyModeDefault(),
         allowDirectFallback: getAllowDirectFallback(),
@@ -292,82 +263,78 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  app.post('/api/auth/login', authLimiter, (req, res) => {
-    const configured = getAccessCode();
-    if (!configured) {
-      res.json({ token: signSessionToken({ role: 'owner' }) });
-      return;
-    }
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success || !verifyAccessCode(parsed.data.code, configured)) {
-      res.status(401).json({ error: 'رمز الدخول غير صحيح.' });
-      return;
-    }
-    res.json({ token: signSessionToken({ role: 'owner' }) });
-  });
-
-  app.post('/api/auth/telegram', authLimiter, (req, res) => {
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
-    if (!botToken) {
-      res.status(400).json({ error: 'توكن البوت غير مهيأ على الخادم.' });
-      return;
-    }
-    const parsed = tgAuthSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'بيانات جلسة تيليجرام غير صالحة.' });
-      return;
-    }
-    const verified = verifyTelegramInitData(parsed.data.initData, botToken);
-    if (!verified || !isTelegramUserAllowed(verified.userId)) {
-      res.status(403).json({ error: 'تعذر التحقق من صلاحية جلسة تيليجرام.' });
-      return;
-    }
-    res.json({ token: signSessionToken({ role: 'telegram', userId: verified.userId }) });
-  });
-
-  app.get('/api/bot/status', requireApiAuth, (_req, res) => {
+  app.get('/api/bot/status', (_req, res) => {
     res.json(telegramBot.getStatus());
   });
 
-  // Safe outbound exit-route connectivity probe (never reveals proxy host/credentials)
-  app.post('/api/proxy/check', requireApiAuth, probeLimiter, async (_req, res) => {
+  // Safe outbound exit-route connectivity probe (never reveals proxy host/credentials or full unmasked IP)
+  app.post('/api/proxy/check', probeLimiter, async (_req, res) => {
     const started = Date.now();
+    const privacyBefore = getPrivacyRuntimeStatus();
+    const proxyStrict = getProxyStrict();
+    const configWarning = getProxyConfigWarning();
     try {
       const { response, viaProxy, proxyLabel } = await safeFetch('https://api.ipify.org?format=json', {
         method: 'GET',
         timeoutMs: 9_000,
+        skipProxyCooldown: true,
+        noServerFallback: true,
       });
       const latencyMs = Date.now() - started;
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         recordProxyProbe({ ok: false, latencyMs, viaProxy, label: proxyLabel });
-        res.status(502).json({ ok: false, viaProxy, latencyMs, error: 'تعذر فحص عنوان الخروج حالياً.' });
+        res.status(502).json({
+          ok: false,
+          viaProxy,
+          proxyConfigured: privacyBefore.proxyConfigured,
+          proxyStrict,
+          proxyFallbackAvailable: privacyBefore.proxyConfigured && !proxyStrict,
+          latencyMs,
+          proxyConfigWarning: configWarning,
+          error: 'تعذر فحص عنوان الخروج حالياً.',
+        });
         return;
       }
       const text = await readLimitedText(response, 4096);
       const parsed = JSON.parse(text) as { ip?: unknown };
       const rawIp = typeof parsed.ip === 'string' ? parsed.ip.trim() : '';
-      const hasLock = getAccessCode() !== null;
-      const exitIp = rawIp ? (hasLock ? rawIp : maskIpAddress(rawIp)) : null;
+      const exitIp = rawIp ? maskIpAddress(rawIp) : null;
       recordProxyProbe({ ok: true, latencyMs, viaProxy, label: proxyLabel });
       res.json({
         ok: true,
         viaProxy,
+        proxyConfigured: privacyBefore.proxyConfigured,
+        proxyStrict,
+        proxyFallbackAvailable: privacyBefore.proxyConfigured && !proxyStrict,
         proxyLabel,
         latencyMs,
         exitIp,
-        masked: !hasLock,
+        masked: true,
+        proxyConfigWarning: configWarning,
       });
     } catch (err) {
       const latencyMs = Date.now() - started;
       const privacy = getPrivacyRuntimeStatus();
       recordProxyProbe({ ok: false, latencyMs, viaProxy: privacy.proxyConfigured, label: privacy.activeProxyLabel });
       console.warn('[api/proxy/check] failed:', redactSecretsInText(err instanceof Error ? err.message : 'unknown'));
+      const fallbackNote =
+        privacy.proxyConfigured && !proxyStrict
+          ? ' سيستمر البحث والتشغيل تلقائياً عبر اتصال الخادم المباشر لإخفاء IP جهازك.'
+          : '';
+      const baseErr =
+        err instanceof UrlValidationError
+          ? err.message
+          : 'تعذر الوصول إلى خادم الفحص عبر المسار الحالي. تحقق من صحة رابط البروكسي في المتغيرات البيئية.';
       res.status(502).json({
         ok: false,
         viaProxy: privacy.proxyConfigured,
+        proxyConfigured: privacy.proxyConfigured,
+        proxyStrict,
+        proxyFallbackAvailable: privacy.proxyConfigured && !proxyStrict,
         latencyMs,
-        error: 'تعذر الوصول إلى خادم الفحص عبر المسار الحالي. تحقق من صحة رابط البروكسي في المتغيرات البيئية.',
+        proxyConfigWarning: configWarning,
+        error: `${baseErr}${fallbackNote}`,
       });
     }
   });
@@ -376,7 +343,7 @@ async function bootstrap(): Promise<void> {
   app.post('/api/telegram/webhook', telegramBot.getWebhookMiddleware());
 
   // Unified smart input resolver (URL, bare domain, URL+query, site:domain query, query | domain, or plain-text search)
-  app.post('/api/resolve', requireApiAuth, extractLimiter, async (req, res) => {
+  app.post('/api/resolve', extractLimiter, async (req, res) => {
     const parsedBody = resolveInputSchema.safeParse(req.body);
     if (!parsedBody.success) {
       res.status(400).json({ error: 'يرجى إدخال اسم مقطع أو رابط أو عنوان موقع.' });
@@ -418,7 +385,7 @@ async function bootstrap(): Promise<void> {
   });
 
   // Direct smart search endpoint (all-web or site-scoped)
-  app.post('/api/search', requireApiAuth, extractLimiter, async (req, res) => {
+  app.post('/api/search', extractLimiter, async (req, res) => {
     const parsedBody = searchSchema.safeParse(req.body);
     if (!parsedBody.success) {
       res.status(400).json({ error: 'يرجى إدخال عبارة بحث صالحة.' });
@@ -438,7 +405,7 @@ async function bootstrap(): Promise<void> {
   });
 
   // Extract single video, playlist, or webpage fallback from any HTTP(S) URL or bare domain
-  app.post('/api/extract', requireApiAuth, extractLimiter, async (req, res) => {
+  app.post('/api/extract', extractLimiter, async (req, res) => {
     const parsedBody = extractSchema.safeParse(req.body);
     if (!parsedBody.success) {
       res.status(400).json({ error: 'يرجى إرسال رابط صحيح أو عنوان موقع مثل example.com.' });
@@ -463,7 +430,7 @@ async function bootstrap(): Promise<void> {
   });
 
   // Resolve and fetch a cached video item (for Mini App /watch?id=... and web player)
-  app.get('/api/item/:id', requireApiAuth, async (req, res) => {
+  app.get('/api/item/:id', async (req, res) => {
     const { id } = req.params;
     if (!isValidId(id)) {
       res.status(400).json({ error: 'معرّف الفيديو غير صالح.' });
@@ -480,7 +447,7 @@ async function bootstrap(): Promise<void> {
   });
 
   // Fetch a cached playlist with all extracted items (for /watch?list=...)
-  app.get('/api/playlist/:id', requireApiAuth, (req, res) => {
+  app.get('/api/playlist/:id', (req, res) => {
     const { id } = req.params;
     if (!isValidId(id)) {
       res.status(400).json({ error: 'معرّف القائمة غير صالح.' });
@@ -503,25 +470,18 @@ async function bootstrap(): Promise<void> {
         totalCount: items.length,
         siteItem: siteItem ? toPublicVideoItem(siteItem, true) : undefined,
         searchMeta: playlist.searchMeta,
+        warning: playlist.warning,
         items,
       },
     });
   });
 
-  // Safe Range-capable streaming proxy for cached items (accepts Bearer or signed ?t= media token when locked)
+  // Safe Range-capable streaming proxy for cached items
   app.get('/api/stream/:id', async (req, res) => {
     const { id } = req.params;
     if (!isValidId(id)) {
       res.status(400).json({ error: 'معرّف غير صالح.' });
       return;
-    }
-    if (getAccessCode() !== null && !extractBearerSession(req)) {
-      const token = typeof req.query.t === 'string' ? req.query.t : '';
-      const verified = verifyProxyToken(token, 'media');
-      if (!verified || verified.url !== `item:${id}`) {
-        res.status(401).json({ error: 'رمز البث غير صالح أو منتهي الصلاحية.' });
-        return;
-      }
     }
     const item = mediaCache.getVideo(id);
     if (!item || !item.isVideo) {
@@ -623,14 +583,6 @@ async function bootstrap(): Promise<void> {
       res.status(400).json({ error: 'معرّف الفيديو غير صالح.' });
       return;
     }
-    if (getAccessCode() !== null && !extractBearerSession(req)) {
-      const token = typeof req.query.t === 'string' ? req.query.t : '';
-      const verified = verifyProxyToken(token, 'media');
-      if (!verified || verified.url !== `item:${id}`) {
-        res.status(401).json({ error: 'يلزم إدخال رمز الدخول لتحميل هذا الملف.' });
-        return;
-      }
-    }
     const qParsed = qualitySchema.safeParse(req.query.quality);
     if (!qParsed.success) {
       res.status(400).json({ error: 'يجب تحديد الجودة: medium (متوسطة) أو high (عالية) فقط.' });
@@ -703,7 +655,7 @@ async function bootstrap(): Promise<void> {
   const server = app.listen(PORT, '0.0.0.0', () => {
     const info = telegramBot.getStatus();
     console.log(
-      `[server] listening on http://0.0.0.0:${PORT} (envFile=${info.privacy.envFileLoaded}, yt-dlp=${info.engines.ytdlpVersion ?? 'missing'}, ffmpeg=${info.engines.ffmpegAvailable}, proxy=${info.privacy.proxyConfigured ? info.privacy.proxyCount : 0}, lock=${info.privacy.accessCodeEnabled})`
+      `[server] listening on http://0.0.0.0:${PORT} (envFile=${info.privacy.envFileLoaded}, yt-dlp=${info.engines.ytdlpVersion ?? 'missing'}, ffmpeg=${info.engines.ffmpegAvailable}, proxy=${info.privacy.proxyConfigured ? info.privacy.proxyCount : 0})`
     );
   });
 

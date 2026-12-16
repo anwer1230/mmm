@@ -9,7 +9,7 @@ type FileKey = 'bot.py' | 'requirements.txt' | 'Dockerfile';
 const FILES: Record<FileKey, { label: string; summary: string; content: string }> = {
   'bot.py': {
     label: 'bot.py',
-    summary: 'النسخة المصححة الكاملة شاملةً البحث الشامل (DuckDuckGo و ytsearch15)، تنقية الأسماء، البحث داخل موقع، أولوية المترجم، وقراءة ملف .env تلقائياً (python-dotenv)، ودعم البروكسي الخارجي (HTTP/SOCKS)، ووسيط البث والصور (/stream و /thumb)، وقائمة تيليجرام المسموحة، والأمر /privacy.',
+    summary: 'النسخة المصححة الكاملة شاملةً البحث الشامل (DuckDuckGo و ytsearch15)، تنقية الأسماء، البحث داخل موقع، أولوية المترجم، وقراءة ملف .env تلقائياً (python-dotenv)، ودعم البروكسي الخارجي (HTTP/SOCKS)، ووسيط البث والصور (/stream و /thumb)، والأمر /privacy.',
     content: FIXED_BOT_PY,
   },
   'requirements.txt': {

@@ -24,6 +24,8 @@ export interface VideoItem {
   isVideo: boolean;
   translated?: boolean;
   mediaKind: MediaKind;
+  embedUrl?: string;
+  embedBlocked?: boolean;
   method: ExtractionMethod;
   playlistId?: string;
   playlistIndex?: number;
@@ -49,6 +51,7 @@ export interface PlaylistRecord {
   totalCount: number;
   siteItemId?: string;
   searchMeta?: SearchMeta;
+  warning?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -68,6 +71,8 @@ export interface PublicVideoItem {
   isVideo: boolean;
   translated: boolean;
   mediaKind: MediaKind;
+  embedUrl?: string;
+  embedBlocked?: boolean;
   method: ExtractionMethod;
   playlistId?: string;
   playlistIndex?: number;
@@ -81,6 +86,7 @@ export interface PublicPlaylist {
   watchPath: string;
   siteItem?: PublicVideoItem;
   searchMeta?: SearchMeta;
+  warning?: string;
   items: PublicVideoItem[];
 }
 
@@ -125,14 +131,17 @@ export interface BotRuntimeStatus {
   privacy: {
     privacyModeDefault: boolean;
     allowDirectFallback: boolean;
+    proxyStrict: boolean;
     envFileLoaded: boolean;
     proxyConfigured: boolean;
     proxyCount: number;
     proxyProtocols: string[];
     activeProxyLabel: string | null;
     healthyProxyCount: number;
-    accessCodeEnabled: boolean;
-    allowedTelegramCount: number;
+    ignoredProxyCount: number;
+    proxyConfigWarning: string | null;
+    lastFailureReason: string | null;
+    lastFailureAt: number | null;
     lastProbe: {
       ok: boolean;
       checkedAt: number;

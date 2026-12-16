@@ -36,7 +36,8 @@ export const COMMON_FIXES: Record<string, string> = {
   مسلسسل: 'مسلسل',
 };
 
-const NOISE_CHARS_REGEX = /[\[\]\(\)\{\}_|*~`^#]+/g;
+const NOISE_CHARS_REGEX = /[\[\]\(\)\{\}_|*~`^#"«»“”‘’]+/g;
+const ARABIC_CHAR_REGEX = /[\u0600-\u06FF]/;
 const BARE_DOMAIN_REGEX =
   /^(?:(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d{1,5})?(?:\/[^\s]*)?$/;
 const LOCAL_HOST_NAMES = new Set(['localhost', 'metadata', 'ip6-localhost', 'ip6-loopback']);
@@ -51,21 +52,50 @@ export function sanitizeAndFixTitle(rawText: string): string {
   text = text.replace(/\s+/g, ' ').trim();
   if (!text) return '';
 
-  const fixedWords = text.split(' ').map((word) => {
-    const lower = word.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(COMMON_FIXES, lower)) {
-      return COMMON_FIXES[lower];
-    }
-    // Collapse characters repeated 3+ times to at most 2, then re-check common fixes
-    const collapsed = word.replace(/(.)\1{2,}/gu, '$1$1');
-    const collapsedLower = collapsed.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(COMMON_FIXES, collapsedLower)) {
-      return COMMON_FIXES[collapsedLower];
-    }
-    return collapsed;
-  });
+  const fixedWords = text
+    .split(' ')
+    .map((raw) => raw.replace(/^'+|'+$/g, ''))
+    .filter(Boolean)
+    .map((word) => {
+      const lower = word.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(COMMON_FIXES, lower)) {
+        return COMMON_FIXES[lower];
+      }
+      // Collapse characters repeated 3+ times to at most 2, then re-check common fixes
+      const collapsed = word.replace(/(.)\1{2,}/gu, '$1$1');
+      const collapsedLower = collapsed.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(COMMON_FIXES, collapsedLower)) {
+        return COMMON_FIXES[collapsedLower];
+      }
+      return collapsed;
+    });
 
   return fixedWords.join(' ').trim();
+}
+
+export function hasArabicText(text: string): boolean {
+  return ARABIC_CHAR_REGEX.test(text);
+}
+
+/**
+ * Strip Latin accent marks (e.g. "Mamá También" -> "Mama Tambien") without touching Arabic characters.
+ */
+export function stripLatinDiacritics(text: string): string {
+  return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
+}
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'full', 'movie', 'video',
+  'watch', 'online', 'free', 'hd', '1080p', '720p', '480p', 'sub', 'subtitles',
+  'subtitle', 'arabic', 'english', 'فيلم', 'فلم', 'مقطع', 'فيديو', 'مترجم',
+  'مترجمة', 'مدبلج', 'كامل', 'مشاهدة', 'تحميل', 'اون', 'لاين', 'من', 'في', 'على',
+]);
+
+export function extractMeaningfulTokens(query: string): string[] {
+  const normalized = stripLatinDiacritics(query.toLowerCase()).replace(/[^\p{L}\p{N}\s]+/gu, ' ');
+  const all = normalized.split(/\s+/).filter((t) => t.length >= 2);
+  const meaningful = all.filter((t) => !STOP_WORDS.has(t));
+  return meaningful.length > 0 ? [...new Set(meaningful)] : [...new Set(all)];
 }
 
 export const cleanAndFixQuery = sanitizeAndFixTitle;

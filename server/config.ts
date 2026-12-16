@@ -45,34 +45,13 @@ export function getProxyAllowUnresolvedDns(): boolean {
   return parseBoolEnv('PROXY_ALLOW_UNRESOLVED_DNS', false);
 }
 
-export function getAccessCode(): string | null {
-  const raw = process.env.APP_ACCESS_CODE?.trim() || '';
-  if (!raw || raw.length < 4 || raw.startsWith('MY_')) return null;
-  return raw;
-}
-
-export function getAllowedTelegramIds(): Set<number> {
-  const raw = process.env.ALLOWED_TELEGRAM_IDS?.trim() || '';
-  const ids = new Set<number>();
-  if (!raw) return ids;
-  for (const part of raw.split(/[\s,;]+/)) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    if (/^\d{3,20}$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (Number.isSafeInteger(parsed) && parsed > 0) {
-        ids.add(parsed);
-      }
-    }
-  }
-  return ids;
-}
-
-export function isTelegramUserAllowed(userId?: number): boolean {
-  const allowed = getAllowedTelegramIds();
-  if (allowed.size === 0) return true;
-  if (!userId) return false;
-  return allowed.has(userId);
+/**
+ * When false (default), if all configured outbound proxies fail or are unreachable,
+ * the server automatically falls back to its own direct connection (the user's device IP
+ * remains hidden behind the server). Set PROXY_STRICT=true to hard-fail instead.
+ */
+export function getProxyStrict(): boolean {
+  return parseBoolEnv('PROXY_STRICT', false);
 }
 
 // Ensure `.env` is read automatically whenever any server module imports config
