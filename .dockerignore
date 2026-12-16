@@ -1,0 +1,13 @@
+node_modules
+dist
+build
+.git
+.gitignore
+.aistudio
+.verify_shots
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+bin

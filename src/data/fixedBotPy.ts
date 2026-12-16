@@ -1,0 +1,1089 @@
+export const FIXED_BOT_PY = String.raw`"""
+متصفح ومحمل الفيديو الشامل — النسخة المصححة والمحدثة بلغة Python (جاهزة للنشر على Render / VPS)
+تتضمن:
+  - تنقية وإصلاح الأسماء والأخطاء الإملائية (sanitize_and_fix_title / clean_and_fix_query)
+  - البحث الشامل في جميع المواقع عبر DuckDuckGo (فيديو وويب) و yt-dlp (ytsearch15)
+  - البحث داخل موقع محدد (site:domain الكلمة، الكلمة | domain، أو رابط/دومين + كلمة)
+  - فتح الدومينات المباشرة (مثل example.com) وعرض «فتح وتصفح الموقع بالكامل» مع استخراج الفيديوهات
+  - أولوية النسخ المترجمة تلقائياً (prefer_translated) مع الأمر /translated وزر تبديل مباشر
+  - جميع إصلاحات الأمان والثبات: HTML مهرب، asyncio.to_thread، حماية الشبكة الداخلية، hls.js،
+    تقسيم الصفحات، زر الرجوع للقائمة، مجلدات مؤقتة مستقلة، وخيارا التحميل (متوسطة / عالية فقط).
+
+اضبط المتغيرات البيئية قبل التشغيل:
+  BOT_TOKEN : التوكن الجديد من @BotFather (بعد إلغاء أي توكن سابق عبر /revoke)
+  BASE_URL  : رابط الخدمة العام بصيغة HTTPS مثل https://your-service.onrender.com
+  PORT      : رقم المنفذ (اختياري، الافتراضي 8080)
+"""
+
+import asyncio
+import html
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+from collections import OrderedDict
+
+import requests
+import yt_dlp
+from bs4 import BeautifulSoup
+from duckduckgo_search import DDGS
+from flask import Flask, render_template_string, request
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from waitress import serve
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+PORT = int(os.environ.get("PORT", "8080"))
+
+CACHE_TTL_SECONDS = 30 * 60
+MAX_CACHE_ITEMS = 1500
+MAX_PLAYLIST_ITEMS = 120
+PAGE_SIZE = 8
+TELEGRAM_MAX_MB = 49.0
+
+VIDEO_EXTENSIONS = (".mp4", ".m4v", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".avi", ".flv")
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+# ==========================================
+# 1. ذاكرة مؤقتة بحد أقصى ومدة انتهاء صلاحية
+# ==========================================
+class TTLCache:
+    def __init__(self, max_size: int, ttl_seconds: int):
+        self._data: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._max_size = max_size
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+
+    def set(self, value: dict) -> str:
+        key = secrets.token_urlsafe(8)
+        now = time.time()
+        with self._lock:
+            self._prune(now)
+            self._data[key] = (now + self._ttl, value)
+            if len(self._data) > self._max_size:
+                self._data.popitem(last=False)
+        return key
+
+    def get(self, key: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            entry = self._data.get(key)
+            if not entry:
+                return None
+            expires_at, value = entry
+            if expires_at <= now:
+                self._data.pop(key, None)
+                return None
+            self._data.move_to_end(key)
+            self._data[key] = (now + self._ttl, value)
+            return value
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._data.items() if exp <= now]
+        for k in expired:
+            self._data.pop(k, None)
+
+
+VIDEO_CACHE = TTLCache(MAX_CACHE_ITEMS, CACHE_TTL_SECONDS)
+PLAYLIST_CACHE = TTLCache(250, CACHE_TTL_SECONDS)
+
+
+# ==========================================
+# 2. التحقق من أمان الروابط ومنع العناوين الداخلية
+# ==========================================
+BLOCKED_HOSTS = {
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+    "ip6-localhost",
+    "ip6-loopback",
+}
+
+
+def _is_private_ip(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def assert_safe_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("يُسمح فقط بروابط http:// أو https://.")
+    if parsed.username or parsed.password:
+        raise ValueError("لا يُسمح بإدخال بيانات دخول داخل الرابط.")
+    host = (parsed.hostname or "").lower()
+    if (
+        not host
+        or host in BLOCKED_HOSTS
+        or host.endswith((".localhost", ".local", ".internal", ".arpa"))
+    ):
+        raise ValueError("لا يمكن فحص عناوين الشبكة الداخلية أو المحلية.")
+
+    try:
+        if _is_private_ip(host):
+            raise ValueError("لا يمكن الوصول إلى عنوان IP خاص أو محلي.")
+        return parsed.geturl()
+    except ValueError as exc:
+        if "لا يمكن الوصول" in str(exc):
+            raise
+
+    if "." not in host:
+        raise ValueError("اسم النطاق في الرابط غير صالح.")
+
+    infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    for info in infos:
+        if _is_private_ip(info[4][0]):
+            raise ValueError("يشير هذا النطاق إلى عنوان شبكة داخلية غير مسموح به.")
+    return parsed.geturl()
+
+
+def safe_get(url: str, timeout: int = 12, max_redirects: int = 5) -> requests.Response:
+    current = assert_safe_url(url)
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"}
+    for _ in range(max_redirects + 1):
+        resp = requests.get(current, headers=headers, timeout=timeout, allow_redirects=False, stream=True)
+        if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+            next_url = urllib.parse.urljoin(current, resp.headers["Location"])
+            resp.close()
+            current = assert_safe_url(next_url)
+            continue
+        return resp
+    raise ValueError("تجاوز الرابط الحد الأقصى لإعادة التوجيه.")
+
+
+# ==========================================
+# 3. تنقية وإصلاح الأسماء + كشف الروابط والدومينات + الترجمة
+# ==========================================
+ARABIC_TRANSLATION_KEYWORDS = ("مترجم", "مترجمة", "ترجمة", "مدبلج", "مدبلجة")
+LATIN_TRANSLATION_KEYWORDS = ("sub", "subbed", "subtitle", "subtitles", "translated", "ar", "arabic")
+TRANSLATION_KEYWORDS = ARABIC_TRANSLATION_KEYWORDS + LATIN_TRANSLATION_KEYWORDS
+_LATIN_TRANS_RE = re.compile(r"\b(?:" + "|".join(LATIN_TRANSLATION_KEYWORDS) + r")\b", flags=re.IGNORECASE)
+
+COMMON_FIXES = {
+    "فلم": "فيلم",
+    "افلام": "أفلام",
+    "مترجمم": "مترجم",
+    "مترجمه": "مترجمة",
+    "حلقات": "حلقة",
+    "موسم": "سيزون",
+    "مسلسسل": "مسلسل",
+}
+
+_BARE_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(/[^\s]*)?$")
+
+
+def sanitize_and_fix_title(raw_text: str) -> str:
+    """ترشيح النص من الرموز والزوائد وتوحيد الحروف وإصلاح الأخطاء الإملائية الشائعة"""
+    if not raw_text:
+        return ""
+    text = unicodedata.normalize("NFKC", raw_text)
+    text = re.sub(r"[\[\]\(\)\{\}_|*~` + '`' + String.raw`^#]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    fixed_words = []
+    for w in text.split():
+        lw = w.lower()
+        if lw in COMMON_FIXES:
+            fixed_words.append(COMMON_FIXES[lw])
+        else:
+            w_clean = re.sub(r"(.)\1{2,}", r"\1\1", w)
+            fixed_words.append(COMMON_FIXES.get(w_clean.lower(), w_clean))
+    return " ".join(fixed_words).strip()
+
+
+clean_and_fix_query = sanitize_and_fix_title
+
+
+def normalize_site_or_url(text: str) -> str | None:
+    """اكتشاف ما إذا كان المدخل رابطاً أو عنوان موقع مثل example.com"""
+    cleaned = text.strip().rstrip(".,);]>")
+    if not cleaned or " " in cleaned:
+        return None
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    if _BARE_DOMAIN_RE.match(cleaned):
+        return "https://" + cleaned
+    return None
+
+
+def clean_domain(raw: str) -> str:
+    domain = raw.strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].lower()
+    return domain[4:] if domain.startswith("www.") else domain
+
+
+def is_translated_text(text: str | None) -> bool:
+    t = (text or "").lower()
+    if any(k in t for k in ARABIC_TRANSLATION_KEYWORDS):
+        return True
+    return bool(_LATIN_TRANS_RE.search(t))
+
+
+def is_translated_entry(title: str | None, info_dict: dict | None = None) -> bool:
+    """التحقق مما إذا كان المقطع يحمل مؤشرات أنه مترجم أو يملك مسارات ترجمة"""
+    if is_translated_text(title):
+        return True
+    if isinstance(info_dict, dict):
+        subs = info_dict.get("subtitles") or {}
+        auto_caps = info_dict.get("automatic_captions") or {}
+        desc = info_dict.get("description") or ""
+        if subs or is_translated_text(desc):
+            return True
+        if any(k.lower().startswith("ar") for k in subs) or any(k.lower().startswith("ar") for k in auto_caps):
+            return True
+    return False
+
+
+# ==========================================
+# 4. خادم البث والتصفح المباشر (Mini App Browser & Player + HLS)
+# ==========================================
+app = Flask(__name__)
+
+BROWSER_PLAYER_HTML = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ title }}</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <style>
+    body { margin: 0; background: #0e0e10; color: #f1f5f9; font-family: system-ui, sans-serif;
+           display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+    .bar { width: 100%; background: #1c1c21; padding: 10px 14px; box-sizing: border-box;
+           display: flex; justify-content: space-between; align-items: center; font-size: 13px;
+           border-bottom: 1px solid #2e2e36; }
+    .bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 72%; color: #ddd; }
+    .bar a { color: #4ea8de; text-decoration: none; font-weight: 600; white-space: nowrap; }
+    video { width: 100%; max-width: 960px; max-height: 82vh; background: #000; margin-top: 12px; }
+    iframe { width: 100%; height: calc(100vh - 46px); border: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span>{{ title }}</span>
+    <a href="{{ target_url }}" target="_blank" rel="noopener noreferrer">فتح خارجياً ↗</a>
+  </div>
+  {% if is_video %}
+    <video id="player" controls autoplay playsinline></video>
+    <script>
+      const src = {{ target_url | tojson }};
+      const video = document.getElementById("player");
+      if (src.toLowerCase().includes(".m3u8") && window.Hls && Hls.isSupported()) {
+        const hls = new Hls();
+        hls.loadSource(src);
+        hls.attachMedia(video);
+      } else {
+        video.src = src;
+      }
+    </script>
+  {% else %}
+    <iframe src="{{ target_url }}" referrerpolicy="no-referrer" allowfullscreen
+            sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"></iframe>
+  {% endif %}
+  <script>
+    if (window.Telegram && window.Telegram.WebApp) {
+      window.Telegram.WebApp.ready();
+      window.Telegram.WebApp.expand();
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+@app.route("/health")
+def health():
+    return {"ok": True}, 200
+
+
+@app.route("/watch")
+def watch_item():
+    vid_id = request.args.get("id", "")
+    data = VIDEO_CACHE.get(vid_id)
+    if not data:
+        return "انتهت صلاحية الرابط، أعد إرساله للبوت.", 404
+
+    if data.get("is_video") and not data.get("stream_url"):
+        stream_url, resolved_title = resolve_stream_url(data["url"])
+        data["stream_url"] = stream_url
+        if resolved_title and resolved_title != "فيديو":
+            data["title"] = resolved_title
+
+    target = data.get("stream_url") or data["url"]
+    if not target.startswith(("http://", "https://")):
+        return "الرابط غير صالح.", 400
+    return render_template_string(
+        BROWSER_PLAYER_HTML,
+        target_url=target,
+        title=data.get("title", "متصفح البوت"),
+        is_video=bool(data.get("is_video", True)),
+    )
+
+
+def run_web():
+    serve(app, host="0.0.0.0", port=PORT, threads=6)
+
+
+# ==========================================
+# 5. البحث الشامل في كل المواقع وداخل موقع محدد
+# ==========================================
+def normalize_entry_url(entry: dict, parent_url: str) -> str | None:
+    for key in ("webpage_url", "original_url", "url"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.startswith(("http://", "https://")):
+            return val
+    vid_id = str(entry.get("id") or entry.get("url") or "").strip()
+    ie_key = str(entry.get("ie_key") or "").lower()
+    if vid_id and ie_key.startswith("youtube"):
+        return f"https://www.youtube.com/watch?v={urllib.parse.quote(vid_id)}"
+    if vid_id and ie_key == "vimeo" and vid_id.isdigit():
+        return f"https://vimeo.com/{vid_id}"
+    if isinstance(entry.get("url"), str) and entry["url"].strip():
+        return urllib.parse.urljoin(parent_url, entry["url"].strip())
+    return None
+
+
+def search_across_all_websites(query: str, prefer_translated: bool = True) -> tuple[str, list[dict]]:
+    """البحث عن المقطع في جميع مواقع الإنترنت مع إعطاء الأولوية للنسخ المترجمة"""
+    fixed_query = sanitize_and_fix_title(query)
+    has_trans_word = is_translated_text(fixed_query)
+    queries_to_run = [fixed_query] if (has_trans_word or not prefer_translated) else [f"{fixed_query} مترجم", fixed_query]
+
+    results: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def add_result(item: dict):
+        u = item.get("url")
+        if not u or not u.startswith(("http://", "https://")) or u in seen_urls:
+            return
+        seen_urls.add(u)
+        results.append(item)
+
+    with DDGS() as ddgs:
+        # 1. البحث في الفيديوهات عبر كافة المواقع
+        for q in queries_to_run:
+            try:
+                for v in ddgs.videos(q, max_results=10):
+                    v_url = v.get("content") or v.get("embed_url")
+                    v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
+                    publisher = v.get("publisher") or urllib.parse.urlparse(v_url or "").netloc
+                    add_result({
+                        "title": f"[{publisher}] {v_title}",
+                        "url": v_url,
+                        "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
+                        "is_video": True,
+                    })
+            except Exception:
+                pass
+
+        # 2. البحث في صفحات المواقع العامة (أفلام، حلقات، مواقع بث مباشرة)
+        for q in queries_to_run:
+            try:
+                for r in ddgs.text(f"{q} مشاهدة وتحميل", max_results=8):
+                    page_url = r.get("href")
+                    page_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
+                    domain = urllib.parse.urlparse(page_url or "").netloc
+                    add_result({
+                        "title": f"[{domain}] {page_title}",
+                        "url": page_url,
+                        "translated": is_translated_text(f"{page_title} {r.get('body', '')}"),
+                        "is_video": False,
+                    })
+            except Exception:
+                pass
+
+    # 3. بحث إضافي عبر yt-dlp (ytsearch15)
+    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10}
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        for q in queries_to_run:
+            try:
+                info = ydl.extract_info(f"ytsearch15:{q}", download=False)
+                for e in (info.get("entries") or []):
+                    if not e:
+                        continue
+                    v_url = normalize_entry_url(e, "https://www.youtube.com")
+                    v_title = sanitize_and_fix_title(e.get("title") or "مقطع بدون عنوان")
+                    add_result({
+                        "title": f"[YouTube] {v_title}",
+                        "url": v_url,
+                        "translated": is_translated_entry(v_title, e),
+                        "is_video": True,
+                    })
+            except Exception:
+                continue
+
+    if prefer_translated:
+        results.sort(key=lambda x: (not x["translated"], not x["is_video"]))
+    else:
+        results.sort(key=lambda x: (not x["is_video"],))
+    return fixed_query, results
+
+
+def search_videos_smart(query: str, site_url: str | None = None, prefer_translated: bool = True) -> tuple[str, list[dict]]:
+    """بحث بالاسم أو داخل موقع محدد مع إعطاء الأولوية للنسخ المترجمة"""
+    if not site_url:
+        return search_across_all_websites(query, prefer_translated=prefer_translated)
+
+    domain = clean_domain(site_url)
+    assert_safe_url(f"https://{domain}")
+    cleaned_query = sanitize_and_fix_title(query)
+    search_terms = [cleaned_query]
+    if prefer_translated and not is_translated_text(cleaned_query):
+        search_terms.insert(0, f"{cleaned_query} مترجم")
+
+    results: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def matches_domain(url: str) -> bool:
+        host = clean_domain(urllib.parse.urlparse(url).netloc)
+        return host == domain or host.endswith(f".{domain}")
+
+    with DDGS() as ddgs:
+        for term in search_terms:
+            try:
+                for v in ddgs.videos(f"site:{domain} {term}", max_results=10):
+                    v_url = v.get("content") or v.get("embed_url") or ""
+                    if not v_url or v_url in seen_urls or not matches_domain(v_url):
+                        continue
+                    v_title = sanitize_and_fix_title(v.get("title") or "فيديو")
+                    seen_urls.add(v_url)
+                    results.append({
+                        "title": v_title,
+                        "url": v_url,
+                        "translated": is_translated_text(f"{v_title} {v.get('description', '')}"),
+                        "is_video": True,
+                    })
+            except Exception:
+                pass
+
+        for term in search_terms:
+            try:
+                for r in ddgs.text(f"site:{domain} {term}", max_results=6):
+                    p_url = r.get("href") or ""
+                    if not p_url or p_url in seen_urls or not matches_domain(p_url):
+                        continue
+                    p_title = sanitize_and_fix_title(r.get("title") or "صفحة موقع")
+                    seen_urls.add(p_url)
+                    results.append({
+                        "title": p_title,
+                        "url": p_url,
+                        "translated": is_translated_text(f"{p_title} {r.get('body', '')}"),
+                        "is_video": False,
+                    })
+            except Exception:
+                pass
+
+    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 10}
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        for term in search_terms:
+            try:
+                info = ydl.extract_info(f"ytsearch15:site:{domain} {term}", download=False)
+                for e in (info.get("entries") or []):
+                    if not e:
+                        continue
+                    v_url = normalize_entry_url(e, f"https://{domain}")
+                    if not v_url or v_url in seen_urls or not matches_domain(v_url):
+                        continue
+                    v_title = sanitize_and_fix_title(e.get("title") or "مقطع بدون عنوان")
+                    seen_urls.add(v_url)
+                    results.append({
+                        "title": v_title,
+                        "url": v_url,
+                        "translated": is_translated_entry(v_title, e),
+                        "is_video": True,
+                    })
+            except Exception:
+                continue
+
+    if not results:
+        try:
+            target = site_url if site_url.startswith(("http://", "https://")) else f"https://{domain}"
+            _, scraped = scrape_page_videos(target)
+            q_lower = cleaned_query.lower()
+            for item in scraped:
+                fixed_t = sanitize_and_fix_title(item["title"])
+                if not q_lower or q_lower in fixed_t.lower() or q_lower in item["url"].lower():
+                    results.append({
+                        "title": fixed_t,
+                        "url": item["url"],
+                        "translated": is_translated_text(fixed_t),
+                        "is_video": True,
+                    })
+        except Exception:
+            pass
+
+    if prefer_translated:
+        results.sort(key=lambda x: (not x["translated"], x["title"]))
+    return cleaned_query, results
+
+
+# ==========================================
+# 6. المحرك الهجين للاستخراج والتحميل
+# ==========================================
+def scrape_page_videos(page_url: str) -> tuple[str, list[dict]]:
+    resp = safe_get(page_url, timeout=12)
+    try:
+        if not resp.ok:
+            return page_url, []
+        raw_bytes = resp.raw.read(2_000_000, decode_content=True)
+        text = raw_bytes.decode("utf-8", errors="replace")
+        final_url = resp.url
+    finally:
+        resp.close()
+
+    soup = BeautifulSoup(text, "html.parser")
+    page_title = sanitize_and_fix_title(soup.title.string.strip()) if (soup.title and soup.title.string) else final_url
+
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def add_item(raw: str | None, title: str, is_video: bool = True):
+        if not raw or len(found) >= MAX_PLAYLIST_ITEMS:
+            return
+        full = urllib.parse.urljoin(final_url, raw.strip().replace("\\/", "/"))
+        if not full.startswith(("http://", "https://")) or full in seen:
+            return
+        seen.add(full)
+        clean_t = sanitize_and_fix_title(title) or f"فيديو {len(found) + 1}"
+        found.append({
+            "title": clean_t[:140],
+            "url": full,
+            "translated": is_translated_text(clean_t),
+            "is_video": is_video,
+        })
+
+    for sel in ('meta[property="og:video:secure_url"]', 'meta[property="og:video"]', 'meta[name="twitter:player:stream"]'):
+        for tag in soup.select(sel):
+            add_item(tag.get("content"), page_title)
+
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            payload = json.loads(script.string or "{}")
+            nodes = payload if isinstance(payload, list) else [payload]
+            for node in nodes:
+                if isinstance(node, dict) and "videoobject" in str(node.get("@type", "")).lower():
+                    add_item(node.get("contentUrl") or node.get("embedUrl"), node.get("name") or page_title)
+        except Exception:
+            pass
+
+    for tag in soup.find_all(["video", "source"]):
+        add_item(tag.get("src") or tag.get("data-src"), tag.get("title") or "")
+
+    for iframe in soup.find_all("iframe", src=True):
+        src = iframe["src"]
+        if any(k in src.lower() for k in ("embed", "player", "video", "stream", "watch")):
+            add_item(src, iframe.get("title") or "مشغل مضمّن في الصفحة")
+
+    for a_tag in soup.find_all("a", href=True):
+        if urllib.parse.urlparse(a_tag["href"]).path.lower().endswith(VIDEO_EXTENSIONS):
+            add_item(a_tag["href"], a_tag.get_text(strip=True))
+
+    unescaped = text.replace("\\/", "/")
+    pattern = r"https?://[^\s'\"<>\\]+?(?:\.mp4|\.m3u8|\.webm|\.mpd)(?:\?[^\s'\"<>\\]*)?"
+    for idx, match in enumerate(re.findall(pattern, unescaped, flags=re.IGNORECASE)[:60]):
+        add_item(match, f"رابط بث مباشر {idx + 1}")
+
+    return page_title, found
+
+
+def extract_url_content(url: str) -> tuple[str, object]:
+    safe_url = assert_safe_url(url)
+    path = urllib.parse.urlparse(safe_url).path.lower()
+    if path.endswith(VIDEO_EXTENSIONS):
+        t = sanitize_and_fix_title(os.path.basename(path)) or "فيديو مباشر"
+        return "single", {"title": t, "url": safe_url, "stream_url": safe_url, "is_video": True, "translated": is_translated_text(t)}
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "playlistend": MAX_PLAYLIST_ITEMS,
+        "socket_timeout": 12,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(safe_url, download=False)
+            if info:
+                return "ytdlp", info
+    except Exception:
+        pass
+
+    try:
+        page_title, scraped = scrape_page_videos(safe_url)
+        return "scraped", {"title": page_title, "items": scraped}
+    except Exception:
+        return "webpage", {"title": safe_url, "items": []}
+
+
+def resolve_stream_url(url: str) -> tuple[str, str]:
+    safe_url = assert_safe_url(url)
+    if urllib.parse.urlparse(safe_url).path.lower().endswith(VIDEO_EXTENSIONS):
+        return safe_url, sanitize_and_fix_title(os.path.basename(urllib.parse.urlparse(safe_url).path)) or "فيديو"
+    ydl_opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": "best[ext=mp4]/best"}
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(safe_url, download=False)
+            return info.get("url") or safe_url, sanitize_and_fix_title(info.get("title") or "فيديو")
+    except Exception:
+        return safe_url, "فيديو"
+
+
+def download_video_file(url: str, quality: str) -> tuple[str, str, str]:
+    if quality not in ("medium", "high"):
+        raise ValueError("الجودة المسموحة فقط: medium أو high.")
+    safe_url = assert_safe_url(url)
+    if quality == "medium":
+        fmt = "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best"
+    else:
+        fmt = "bestvideo[height<=1080][ext=mp4][filesize<42M]+bestaudio[ext=m4a][filesize<8M]/best[height<=1080][ext=mp4][filesize<49M]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best"
+
+    job_dir = tempfile.mkdtemp(prefix="anwer_dl_")
+    try:
+        ydl_opts = {
+            "format": fmt,
+            "noplaylist": True,
+            "outtmpl": os.path.join(job_dir, "media.%(ext)s"),
+            "merge_output_format": "mp4",
+            "max_filesize": 60 * 1024 * 1024,
+            "quiet": True,
+            "no_warnings": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(safe_url, download=True)
+            title = sanitize_and_fix_title(info.get("title") or "فيديو")
+        files = [f for f in os.listdir(job_dir) if f.startswith("media.") and not f.endswith(".part")]
+        if not files:
+            raise RuntimeError("لم يتم إنتاج ملف بعد التحميل.")
+        chosen = "media.mp4" if "media.mp4" in files else files[0]
+        return os.path.join(job_dir, chosen), title, job_dir
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+
+# ==========================================
+# 7. معالجات تيليجرام (HTML + بحث ذكي + تصفح + جودتين فقط)
+# ==========================================
+def open_button(label: str, url: str, is_private: bool) -> InlineKeyboardButton:
+    if is_private and url.startswith("https://"):
+        return InlineKeyboardButton(label, web_app=WebAppInfo(url=url))
+    return InlineKeyboardButton(label, url=url)
+
+
+def render_playlist_view(pl_id: str, page: int, is_private: bool, parent_back: str = "") -> tuple[str, InlineKeyboardMarkup] | None:
+    pl = PLAYLIST_CACHE.get(pl_id)
+    if not pl:
+        return None
+    item_ids = pl["item_ids"]
+    total = len(item_ids)
+    total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PAGE_SIZE
+    rows: list[list[InlineKeyboardButton]] = []
+
+    site_key = pl.get("site_key")
+    if site_key and not pl.get("is_search"):
+        site_url = f"{BASE_URL}/watch?id={site_key}" if BASE_URL.startswith("https://") else pl.get("source_url", "")
+        rows.append([open_button("فتح وتصفح الموقع بالكامل", site_url, is_private)])
+
+    for offset, vid_id in enumerate(item_ids[start : start + PAGE_SIZE]):
+        item = VIDEO_CACHE.get(vid_id)
+        if not item:
+            continue
+        num = start + offset + 1
+        badge = "مترجم" if item.get("translated") else ("فيديو" if item.get("is_video", True) else "موقع")
+        title = item["title"][:36] + ("…" if len(item["title"]) > 36 else "")
+        rows.append([InlineKeyboardButton(f"{num}. {badge} | {title}", callback_data=f"sel|{vid_id}|{pl_id}|{page}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("السابق", callback_data=f"pl|{pl_id}|{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1} / {total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("التالي", callback_data=f"pl|{pl_id}|{page + 1}"))
+        rows.append(nav)
+
+    if pl.get("is_search"):
+        pref = pl.get("prefer_translated", True)
+        rows.append([InlineKeyboardButton(f"أولوية المترجم: {'مفعّلة' if pref else 'متوقفة'}", callback_data=f"tr|{pl_id}")])
+
+    effective_parent = parent_back or pl.get("parent_back", "")
+    if effective_parent:
+        _, p_id, p_page = effective_parent.split("|")
+        rows.append([InlineKeyboardButton("العودة إلى نتائج البحث", callback_data=f"pl|{p_id}|{p_page}")])
+
+    if pl.get("is_search"):
+        scope = f"داخل <code>{html.escape(pl['site_domain'])}</code>" if pl.get("site_domain") else "<b>جميع المواقع</b>"
+        text = (
+            f"الاسم بعد التنقية والإصلاح: <b>{html.escape(pl['fixed_query'])}</b>\n"
+            f"نطاق البحث: {scope} · <b>{total}</b> نتيجة (صفحة {page + 1} من {total_pages}).\n"
+            f"اختر أي نتيجة لفتحها وعرض خيارات المشاهدة أو التحميل:"
+        )
+    else:
+        text = (
+            f"<b>{html.escape(pl['title'][:150])}</b>\n"
+            f"تم فتح الموقع واستخراج <b>{total}</b> فيديو (صفحة {page + 1} من {total_pages}).\n"
+            f"تصفح الموقع أو اضغط على أي فيديو:"
+        )
+    return text, InlineKeyboardMarkup(rows)
+
+
+def render_video_view(vid_id: str, data: dict, is_private: bool, back: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    watch_url = f"{BASE_URL}/watch?id={vid_id}" if BASE_URL.startswith("https://") else data["url"]
+    if data.get("is_video", True):
+        rows = [[open_button("مشاهدة (بث مباشر)", watch_url, is_private), InlineKeyboardButton("تحميل", callback_data=f"dlm|{vid_id}{back}")]]
+    else:
+        rows = [
+            [open_button("فتح وتصفح الموقع بالكامل", watch_url, is_private)],
+            [InlineKeyboardButton("محاولة تحميل كفيديو", callback_data=f"dlm|{vid_id}{back}")],
+        ]
+    if back:
+        _, pl_id, page = back.split("|")
+        rows.append([InlineKeyboardButton("العودة إلى القائمة", callback_data=f"pl|{pl_id}|{page}")])
+    text = f"<b>{html.escape(data['title'][:180])}</b>\n\nاختر مشاهدة مباشرة أو تحميل (جودة متوسطة أو عالية فقط):"
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def send_search_results(status_msg, fixed_query: str, items: list[dict], is_private: bool, site_domain: str | None = None, prefer_translated: bool = True):
+    if not items:
+        await status_msg.edit_text(
+            f"لم يتم العثور على نتائج مطابقة لـ: <b>{html.escape(fixed_query)}</b>",
+            parse_mode="HTML",
+        )
+        return
+    ids = [VIDEO_CACHE.set(it) for it in items[:80]]
+    pl_id = PLAYLIST_CACHE.set({
+        "title": fixed_query,
+        "fixed_query": fixed_query,
+        "site_domain": site_domain,
+        "prefer_translated": prefer_translated,
+        "is_search": True,
+        "item_ids": ids,
+    })
+    view = render_playlist_view(pl_id, 0, is_private)
+    if view:
+        await status_msg.edit_text(view[0], reply_markup=view[1], parse_mode="HTML")
+
+
+async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_back: str = ""):
+    try:
+        source_type, payload = await asyncio.to_thread(extract_url_content, url)
+    except ValueError as err:
+        await status_msg.edit_text(html.escape(str(err)), parse_mode="HTML")
+        return
+    except Exception:
+        kb = InlineKeyboardMarkup([[open_button("فتح الرابط في المتصفح", url, is_private)]])
+        await status_msg.edit_text("تعذر فحص الرابط تلقائياً. يمكنك فتحه مباشرة:", reply_markup=kb)
+        return
+
+    if source_type == "single":
+        vid_id = VIDEO_CACHE.set(payload)
+        text, kb = render_video_view(vid_id, payload, is_private, parent_back)
+        await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    site_key = VIDEO_CACHE.set({"title": url, "url": url, "stream_url": url, "is_video": False})
+
+    if source_type == "ytdlp":
+        entries = [e for e in (payload.get("entries") or []) if e]
+        if len(entries) > 1:
+            ids = []
+            for idx, entry in enumerate(entries[:MAX_PLAYLIST_ITEMS]):
+                e_url = normalize_entry_url(entry, url)
+                if not e_url:
+                    continue
+                v_title = sanitize_and_fix_title(entry.get("title") or f"فيديو {idx + 1}")
+                ids.append(VIDEO_CACHE.set({"title": v_title, "url": e_url, "is_video": True, "translated": is_translated_entry(v_title, entry)}))
+            pl_id = PLAYLIST_CACHE.set({
+                "title": sanitize_and_fix_title(payload.get("title") or "قائمة فيديوهات"),
+                "source_url": url,
+                "site_key": site_key,
+                "is_search": False,
+                "parent_back": parent_back,
+                "item_ids": ids,
+            })
+            view = render_playlist_view(pl_id, 0, is_private, parent_back)
+            if view:
+                await status_msg.edit_text(view[0], reply_markup=view[1], parse_mode="HTML")
+                return
+        v_title = sanitize_and_fix_title(payload.get("title") or "فيديو")
+        item = {"title": v_title, "url": url, "is_video": True, "translated": is_translated_entry(v_title, payload)}
+        vid_id = VIDEO_CACHE.set(item)
+        text, kb = render_video_view(vid_id, item, is_private, parent_back)
+        await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    scraped_items = payload.get("items", []) if isinstance(payload, dict) else []
+    if scraped_items:
+        ids = [VIDEO_CACHE.set(it) for it in scraped_items[:MAX_PLAYLIST_ITEMS]]
+        pl_id = PLAYLIST_CACHE.set({
+            "title": payload.get("title") or url,
+            "source_url": url,
+            "site_key": site_key,
+            "is_search": False,
+            "parent_back": parent_back,
+            "item_ids": ids,
+        })
+        view = render_playlist_view(pl_id, 0, is_private, parent_back)
+        if view:
+            await status_msg.edit_text(view[0], reply_markup=view[1], parse_mode="HTML")
+            return
+
+    text, kb = render_video_view(site_key, {"title": url, "url": url, "is_video": False}, is_private, parent_back)
+    await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n"
+        "• <b>اكتب اسم أي مقطع أو فيلم:</b> سأصحح الاسم تلقائياً وأبحث في <b>كل المواقع كافة</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n"
+        "• <b>ابحث داخل موقع محدد:</b> <code>site:youtube.com شرح بايثون</code> أو <code>شرح بايثون | youtube.com</code> أو رابط متبوع بكلمة بحث.\n"
+        "• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه مباشرة وأستخرج فيديوهاته للمشاهدة أو التحميل (متوسط / عالي فقط).\n"
+        "• لتبديل أولوية المترجم أرسل /translated.",
+        parse_mode="HTML",
+    )
+
+
+async def toggle_translated_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    current = context.user_data.get("prefer_translated", True)
+    context.user_data["prefer_translated"] = not current
+    state = "تفعيل" if not current else "إيقاف"
+    await update.message.reply_text(f"تم <b>{state}</b> أولوية النسخ المترجمة في نتائج البحث.", parse_mode="HTML")
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw_text = (update.message.text or "").strip()
+    if not raw_text:
+        return
+
+    is_private = update.effective_chat.type == "private"
+    prefer_trans = context.user_data.get("prefer_translated", True)
+
+    # 1. رابط كامل (وحده أو متبوع بنص بحث داخل الموقع)
+    url_match = re.search(r"https?://\S+", raw_text)
+    if url_match:
+        url = url_match.group(0).rstrip(".,);]>")
+        extra_query = raw_text.replace(url_match.group(0), "").strip()
+        if extra_query:
+            domain = clean_domain(urllib.parse.urlparse(url).netloc)
+            status = await update.message.reply_text(
+                f"جاري البحث داخل <code>{html.escape(domain)}</code> عن: <b>{html.escape(sanitize_and_fix_title(extra_query))}</b>...",
+                parse_mode="HTML",
+            )
+            try:
+                fixed_q, items = await asyncio.to_thread(search_videos_smart, extra_query, url, prefer_trans)
+                await send_search_results(status, fixed_q, items, is_private, domain, prefer_trans)
+            except ValueError as err:
+                await status.edit_text(html.escape(str(err)), parse_mode="HTML")
+            return
+        status = await update.message.reply_text("جاري فتح الموقع واستخراج كل ما فيه...")
+        await open_and_extract_url(status, url, is_private)
+        return
+
+    # 2. عنوان موقع بدون https:// (مثل vimeo.com)
+    detected_url = normalize_site_or_url(raw_text)
+    if detected_url:
+        status = await update.message.reply_text("جاري فتح الموقع واستخراج كل ما فيه...")
+        await open_and_extract_url(status, detected_url, is_private)
+        return
+
+    # 3. البحث داخل موقع بصيغة site:domain الاسم أو الاسم | domain
+    site_domain = None
+    search_query = raw_text
+    site_match = re.search(r"\bsite:([^\s]+)\s+(.+)", raw_text, flags=re.IGNORECASE)
+    if site_match:
+        site_domain = clean_domain(site_match.group(1))
+        search_query = site_match.group(2).strip()
+    elif "|" in raw_text:
+        left, right = raw_text.split("|", 1)
+        cand_domain = clean_domain(right)
+        if left.strip() and "." in cand_domain and " " not in cand_domain:
+            search_query = left.strip()
+            site_domain = cand_domain
+    else:
+        tokens = raw_text.split(None, 1)
+        if len(tokens) == 2 and normalize_site_or_url(tokens[0]):
+            site_domain = clean_domain(tokens[0])
+            search_query = tokens[1].strip()
+
+    fixed_preview = sanitize_and_fix_title(search_query)
+    status = await update.message.reply_text(
+        f"جاري تنقية الاسم والبحث عن: <b>{html.escape(fixed_preview)}</b>...",
+        parse_mode="HTML",
+    )
+    try:
+        fixed_q, items = await asyncio.to_thread(search_videos_smart, search_query, site_domain, prefer_trans)
+        await send_search_results(status, fixed_q, items, is_private, site_domain, prefer_trans)
+    except ValueError as err:
+        await status.edit_text(html.escape(str(err)), parse_mode="HTML")
+
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "noop":
+        return
+
+    parts = query.data.split("|")
+    action = parts[0]
+    is_private = update.effective_chat.type == "private"
+
+    if action == "tr":
+        pl_id = parts[1]
+        pl = PLAYLIST_CACHE.get(pl_id)
+        if not pl or not pl.get("is_search"):
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد البحث.")
+            return
+        next_pref = not pl.get("prefer_translated", True)
+        pl["prefer_translated"] = next_pref
+        context.user_data["prefer_translated"] = next_pref
+        entries = [(vid_id, VIDEO_CACHE.get(vid_id)) for vid_id in pl["item_ids"]]
+        entries = [(k, v) for k, v in entries if v]
+        entries.sort(key=lambda pair: (not pair[1].get("translated") if next_pref else False, not pair[1].get("is_video", True)))
+        pl["item_ids"] = [k for k, _ in entries]
+        view = render_playlist_view(pl_id, 0, is_private)
+        if view:
+            await query.edit_message_text(view[0], reply_markup=view[1], parse_mode="HTML")
+        return
+
+    if action == "pl":
+        view = render_playlist_view(parts[1], int(parts[2]), is_private)
+        if not view:
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد البحث أو إرسال الرابط.")
+            return
+        await query.edit_message_text(view[0], reply_markup=view[1], parse_mode="HTML")
+        return
+
+    if action == "sel":
+        vid_id = parts[1]
+        data = VIDEO_CACHE.get(vid_id)
+        if not data:
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد البحث أو إرسال الرابط.")
+            return
+        back = f"|{parts[2]}|{parts[3]}" if len(parts) >= 4 else ""
+        if not data.get("is_video", True):
+            await query.edit_message_text("جاري الفتح والفحص...")
+            await open_and_extract_url(query.message, data["url"], is_private, back)
+            return
+        text, kb = render_video_view(vid_id, data, is_private, back)
+        await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if action == "vw":
+        vid_id = parts[1]
+        data = VIDEO_CACHE.get(vid_id)
+        if not data:
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد البحث أو إرسال الرابط.")
+            return
+        back = f"|{parts[2]}|{parts[3]}" if len(parts) >= 4 else ""
+        text, kb = render_video_view(vid_id, data, is_private, back)
+        await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if action == "dlm":
+        vid_id = parts[1]
+        data = VIDEO_CACHE.get(vid_id)
+        if not data:
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد إرسال الرابط.")
+            return
+        back = f"|{parts[2]}|{parts[3]}" if len(parts) >= 4 else ""
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("جودة متوسطة (480p)", callback_data=f"dl|m|{vid_id}{back}"),
+                InlineKeyboardButton("جودة عالية (1080p)", callback_data=f"dl|h|{vid_id}{back}"),
+            ],
+            [InlineKeyboardButton("رجوع", callback_data=f"vw|{vid_id}{back}")],
+        ])
+        await query.edit_message_text(
+            f"<b>تحميل:</b> {html.escape(data['title'][:160])}\n\nاختر الجودة (متوسطة أو عالية فقط):",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return
+
+    if action == "dl":
+        quality = "medium" if parts[1] == "m" else "high"
+        vid_id = parts[2]
+        data = VIDEO_CACHE.get(vid_id)
+        if not data:
+            await query.edit_message_text("انتهت صلاحية الجلسة، أعد إرسال الرابط.")
+            return
+        q_label = "المتوسطة (480p)" if quality == "medium" else "العالية (1080p)"
+        await query.edit_message_text(f"جاري التحميل بالجودة <b>{q_label}</b>...", parse_mode="HTML")
+
+        job_dir = None
+        try:
+            file_path, title, job_dir = await asyncio.to_thread(download_video_file, data["url"], quality)
+            size_mb = os.path.getsize(file_path) / (1024 * 1024)
+            if size_mb > TELEGRAM_MAX_MB:
+                await query.edit_message_text(
+                    f"حجم الملف (<b>{size_mb:.1f} MB</b>) يتجاوز حد البوت في تيليجرام (50 MB).\n"
+                    f"جرّب <b>الجودة المتوسطة</b> أو استخدم <b>المشاهدة المباشرة</b>.",
+                    parse_mode="HTML",
+                )
+            else:
+                with open(file_path, "rb") as fh:
+                    await query.message.reply_video(
+                        video=fh,
+                        caption=f"<b>{html.escape(title[:180])}</b>\nالجودة: {q_label}",
+                        parse_mode="HTML",
+                        supports_streaming=True,
+                    )
+                await query.message.delete()
+        except Exception as err:
+            await query.edit_message_text(
+                f"تعذر التحميل المباشر لهذا الرابط:\n<code>{html.escape(str(err)[:140])}</code>",
+                parse_mode="HTML",
+            )
+        finally:
+            if job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("يرجى تعيين المتغير البيئي BOT_TOKEN قبل التشغيل.")
+    threading.Thread(target=run_web, daemon=True).start()
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler(["start", "help"], start))
+    application.add_handler(CommandHandler("translated", toggle_translated_cmd))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(CallbackQueryHandler(button_callback))
+    print("البوت الشامل يعمل الآن...")
+    application.run_polling()
+
+
+if __name__ == "__main__":
+    main()
+`;

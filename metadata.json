@@ -1,0 +1,6 @@
+{
+  "name": "أنور ميديا — متصفح ومحمل الفيديو",
+  "description": "متصفح ومحمل فيديو شامل مع بوت تيليجرام ومشغل بث مباشر وخيارات تحميل متوسطة وعالية الجودة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

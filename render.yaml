@@ -1,0 +1,23 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+# All secret values are intentionally omitted from this file.
+# Enter TELEGRAM_BOT_TOKEN in the Render dashboard (Environment) during setup.
+services:
+  - type: web
+    name: anwer-media-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TELEGRAM_MODE
+        value: webhook
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      # Optional: only set PUBLIC_BASE_URL if you attach a custom domain.
+      # Render automatically supplies RENDER_EXTERNAL_URL for webhook and Mini App links.
