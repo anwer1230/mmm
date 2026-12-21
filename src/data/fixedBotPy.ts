@@ -13,6 +13,7 @@ export const FIXED_BOT_PY = String.raw`"""
 
 انسخ ملف .env.example إلى .env واضبط المتغيرات داخله (يُقرأ تلقائياً عبر python-dotenv):
   BOT_TOKEN (أو TELEGRAM_BOT_TOKEN) : التوكن الجديد من @BotFather
+  GEMINI_API_KEY                    : مفتاح Gemini لاستخراج النص الكامل من الصور وملفات PDF
   BASE_URL (أو PUBLIC_BASE_URL)     : رابط الخدمة العام بصيغة HTTPS مثل https://your-service.onrender.com
   OUTBOUND_PROXY_URL                : رابط بروكسي حقيقي اختياري (اتركه فارغاً إن لم تمتلك واحداً)
   PROXY_STRICT                      : false افتراضياً (عند false يعود للاتصال عبر IP الخادم عند تعطل البروكسي)
@@ -27,6 +28,7 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import ipaddress
 import json
 import os
@@ -71,6 +73,8 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+MAX_OCR_BYTES = 18 * 1024 * 1024
 BASE_URL = (
     os.environ.get("BASE_URL")
     or os.environ.get("PUBLIC_BASE_URL")
@@ -257,6 +261,8 @@ def redact_secrets(text: str) -> str:
         cleaned = cleaned.replace(OUTBOUND_PROXY_URL, "[redacted-proxy]")
     if BOT_TOKEN:
         cleaned = cleaned.replace(BOT_TOKEN, "***")
+    if GEMINI_API_KEY:
+        cleaned = cleaned.replace(GEMINI_API_KEY, "***")
     return cleaned
 
 
@@ -1160,6 +1166,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• <b>اكتب اسم أي مقطع أو فيلم:</b> سأصحح الاسم تلقائياً وأبحث في <b>كل المواقع كافة</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n"
         "• <b>ابحث داخل موقع محدد:</b> <code>site:youtube.com شرح بايثون</code> أو <code>شرح بايثون | youtube.com</code> أو رابط متبوع بكلمة بحث.\n"
         "• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه مباشرة وأستخرج فيديوهاته للمشاهدة أو التحميل (متوسط / عالي فقط).\n"
+        "• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو.\n"
         "• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لحالة أو تبديل وضع الخصوصية والوسيط.",
         parse_mode="HTML",
     )
@@ -1380,6 +1387,188 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 shutil.rmtree(job_dir, ignore_errors=True)
 
 
+_OCR_EXT_MIME = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
+
+_OCR_SYSTEM_INSTRUCTION = (
+    "أنت محرك نسخ نصي (OCR) دقيق للغاية. استخرج كل النص المرئي داخل الصورة أو ملف PDF كاملاً وحرفياً كما هو دون حذف أو اختصار أو تلخيص أو ترجمة أو شرح. "
+    "حافظ على اللغة الأصلية والرموز والأرقام وعلامات الترقيم والأسطر والترتيب الطبيعي للقراءة وكل الصفحات. لا تضف أي مقدمات أو خواتيم؛ أعد النص الخام فقط. "
+    "إذا لم يوجد أي نص مقروء فأعد سلسلة فارغة فقط."
+)
+
+
+def _resolve_ocr_mime(mime_type: str | None, file_name: str | None) -> tuple[str, str] | None:
+    norm = (mime_type or "").lower().split(";")[0].strip()
+    if norm == "application/pdf":
+        return "document", "application/pdf"
+    if norm == "image/jpg":
+        return "image", "image/jpeg"
+    if norm in ("image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/tiff", "image/heic", "image/heif"):
+        return "image", norm
+    ext = os.path.splitext(file_name or "")[1].lower()
+    mapped = _OCR_EXT_MIME.get(ext)
+    if mapped == "application/pdf":
+        return "document", mapped
+    if mapped:
+        return "image", mapped
+    return None
+
+
+def _verify_ocr_magic_bytes(data: bytes, expected_mime: str) -> bool:
+    if len(data) < 8:
+        return False
+    if expected_mime == "application/pdf":
+        return b"%PDF-" in data[:1024]
+    if expected_mime == "image/jpeg":
+        return data[:3] == b"\xff\xd8\xff"
+    if expected_mime == "image/png":
+        return data[:4] == b"\x89PNG"
+    if expected_mime == "image/gif":
+        return data[:6] in (b"GIF87a", b"GIF89a")
+    if expected_mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if expected_mime == "image/bmp":
+        return data[:2] == b"BM"
+    if expected_mime == "image/tiff":
+        return data[:4] in (b"II*\x00", b"MM\x00*")
+    if expected_mime in ("image/heic", "image/heif"):
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+    return False
+
+
+def _split_telegram_text(full_text: str, max_len: int = 3900) -> list[str]:
+    text = full_text.strip()
+    if not text:
+        return []
+    chunks = []
+    pos = 0
+    while pos < len(text):
+        if pos + max_len >= len(text):
+            chunks.append(text[pos:])
+            break
+        end = pos + max_len
+        min_break = pos + int(max_len * 0.55)
+        cut = text.rfind("\n\n", min_break, end)
+        if cut == -1:
+            cut = text.rfind("\n", min_break, end)
+        if cut == -1:
+            cut = text.rfind(" ", min_break, end)
+        if cut == -1:
+            chunks.append(text[pos:end])
+            pos = end
+        else:
+            chunks.append(text[pos:cut])
+            pos = cut + 1
+    return [c for c in chunks if c]
+
+
+def _extract_verbatim_text_gemini(file_bytes: bytes, kind: str, mime_type: str) -> str:
+    if not GEMINI_API_KEY or "MY_GEMINI" in GEMINI_API_KEY:
+        raise ValueError("خدمة استخراج النص غير مفعّلة بعد لأن GEMINI_API_KEY غير مضبوط.")
+    if len(file_bytes) > MAX_OCR_BYTES:
+        raise ValueError("حجم الملف يتجاوز الحد المسموح (18 MB).")
+    if not _verify_ocr_magic_bytes(file_bytes, mime_type):
+        raise ValueError("محتوى الملف لا يطابق صيغة صورة أو PDF صالحة.")
+
+    payload = {
+        "model": "gemini-helium",
+        "system_instruction": _OCR_SYSTEM_INSTRUCTION,
+        "input": [
+            {"type": kind, "mime_type": mime_type, "data": base64.b64encode(file_bytes).decode("ascii")},
+            {"type": "text", "text": "استخرج جميع النصوص الموجودة في هذا الملف كاملةً وحرفياً كما هي بالضبط، دون إضافة أو حذف أو تلخيص."},
+        ],
+        "generation_config": {"thinking_level": "low"},
+        "store": False,
+    }
+    resp = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY, "User-Agent": "aistudio-build"},
+        json=payload,
+        timeout=90,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"تعذر استخراج النص (HTTP {resp.status_code}).")
+    data = resp.json()
+    out = data.get("output_text")
+    if isinstance(out, str) and out.strip():
+        return out.replace("\r\n", "\n").strip()
+    parts = []
+    for step in (data.get("steps") or []):
+        if step.get("type") == "model_output":
+            for block in (step.get("content") or []):
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+    return "\n".join(parts).replace("\r\n", "\n").strip()
+
+
+async def _run_ocr_for_message(update: Update, file_obj, kind: str, mime_type: str, file_name: str, kind_label: str):
+    if not GEMINI_API_KEY or "MY_GEMINI" in GEMINI_API_KEY:
+        await update.message.reply_text("ميزة استخراج النص غير مفعّلة لأن GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+        return
+    if file_obj.file_size and file_obj.file_size > MAX_OCR_BYTES:
+        await update.message.reply_text("حجم الملف يتجاوز الحد المسموح (18 MB).")
+        return
+    status_msg = await update.message.reply_text(f"جاري قراءة {kind_label} واستخراج كل المحتوى النصي كاملاً كما هو...")
+    try:
+        tg_file = await file_obj.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        extracted = await asyncio.to_thread(_extract_verbatim_text_gemini, raw, kind, mime_type)
+        if not extracted:
+            await status_msg.edit_text("لم يتم العثور على أي نص واضح داخل هذا الملف.")
+            return
+        chunks = _split_telegram_text(extracted)
+        if len(chunks) == 1:
+            header = "النص المستخرج كاملاً كما هو:\n\n"
+            if len(header) + len(chunks[0]) <= 4090:
+                await status_msg.edit_text(header + chunks[0])
+            else:
+                await status_msg.edit_text(f"تم استخراج النص كاملاً ({len(extracted)} حرفاً):")
+                await update.message.reply_text(chunks[0])
+            return
+        send_count = min(len(chunks), 25)
+        await status_msg.edit_text(f"تم استخراج النص كاملاً ({len(extracted)} حرفاً · {len(chunks)} أجزاء):")
+        for chunk in chunks[:send_count]:
+            await update.message.reply_text(chunk)
+            await asyncio.sleep(0.25)
+        if len(chunks) > 2 or len(chunks) > send_count:
+            safe_base = re.sub(r"[^\w-]+", "_", os.path.splitext(file_name or "document")[0]).strip("_")[:60] or "extracted"
+            buf = io.BytesIO(extracted.encode("utf-8"))
+            buf.name = f"{safe_base}_text.txt"
+            await update.message.reply_document(document=buf, caption=f"الملف النصي الكامل ({len(extracted)} حرفاً)")
+    except Exception as err:
+        await status_msg.edit_text(redact_secrets(str(err))[:300] or "تعذر استخراج النص حالياً.")
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.photo:
+        return
+    largest = update.message.photo[-1]
+    await _run_ocr_for_message(update, largest, "image", "image/jpeg", "photo.jpg", "الصورة")
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.document:
+        return
+    doc = update.message.document
+    resolved = _resolve_ocr_mime(doc.mime_type, doc.file_name)
+    if not resolved:
+        await update.message.reply_text("لاستخراج النص، يرجى إرسال صورة (JPG / PNG / WebP / GIF / BMP / TIFF / HEIC) أو ملف PDF فقط.")
+        return
+    kind, mime_type = resolved
+    await _run_ocr_for_message(update, doc, kind, mime_type, doc.file_name or "document.pdf", "ملف PDF" if kind == "document" else "الصورة")
+
+
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("يرجى تعيين BOT_TOKEN أو TELEGRAM_BOT_TOKEN في ملف .env أو متغيرات البيئة.")
@@ -1388,6 +1577,8 @@ def main():
     application.add_handler(CommandHandler(["start", "help"], start))
     application.add_handler(CommandHandler("translated", toggle_translated_cmd))
     application.add_handler(CommandHandler("privacy", privacy_cmd))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(button_callback))
     print("البوت الشامل يعمل الآن...")

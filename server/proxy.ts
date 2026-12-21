@@ -207,6 +207,10 @@ export function redactSecretsInText(input: string): string {
   if (botToken && botToken.length >= 10) {
     out = out.split(botToken).join('***');
   }
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey && geminiKey.length >= 10) {
+    out = out.split(geminiKey).join('***');
+  }
   return out;
 }
 

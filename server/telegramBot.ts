@@ -12,6 +12,16 @@ import {
   formatDuration,
   getEngineInfo,
 } from './extractor.ts';
+import {
+  MAX_OCR_FILE_BYTES,
+  MAX_OCR_TELEGRAM_MESSAGES,
+  OcrError,
+  extractVerbatimTextFromBuffer,
+  isOcrConfigured,
+  resolveSupportedOcrMime,
+  splitTextForTelegram,
+} from './ocr.ts';
+import type { OcrFileDescriptor } from './ocr.ts';
 import { describeProxyFailureAr, getPrivacyRuntimeStatus, redactSecretsInText } from './proxy.ts';
 import {
   parseSmartInput,
@@ -108,6 +118,7 @@ class TelegramBotManager {
         ytdlpAvailable: engines.ytdlpAvailable,
         ytdlpVersion: engines.ytdlpVersion,
         ffmpegAvailable: engines.ffmpegAvailable,
+        ocrConfigured: isOcrConfigured(),
       },
       limits: {
         telegramMaxUploadMb: TELEGRAM_MAX_UPLOAD_MB,
@@ -491,6 +502,246 @@ class TelegramBotManager {
     }
   }
 
+  private async downloadTelegramFileBuffer(
+    ctx: Context,
+    fileId: string,
+    reportedSize?: number
+  ): Promise<Buffer> {
+    if (reportedSize && reportedSize > MAX_OCR_FILE_BYTES) {
+      throw new OcrError(
+        `حجم الملف (${(reportedSize / (1024 * 1024)).toFixed(1)} MB) يتجاوز الحد المسموح (${Math.round(MAX_OCR_FILE_BYTES / (1024 * 1024))} MB).`,
+        413
+      );
+    }
+
+    const token = this.getToken();
+    if (!token) {
+      throw new OcrError('توكن البوت غير مضبوط.', 500);
+    }
+
+    const fileInfo = await ctx.api.getFile(fileId);
+    const rawPath = (fileInfo.file_path ?? '').trim();
+    if (
+      !rawPath ||
+      rawPath.startsWith('/') ||
+      rawPath.includes('\\') ||
+      rawPath.includes('..') ||
+      rawPath.includes('?') ||
+      rawPath.includes('#')
+    ) {
+      throw new OcrError('تعذر التحقق من مسار الملف في تيليجرام.', 400);
+    }
+
+    if (fileInfo.file_size && fileInfo.file_size > MAX_OCR_FILE_BYTES) {
+      throw new OcrError(
+        `حجم الملف يتجاوز الحد المسموح (${Math.round(MAX_OCR_FILE_BYTES / (1024 * 1024))} MB).`,
+        413
+      );
+    }
+
+    const encodedPath = rawPath.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    const fileUrl = `https://api.telegram.org/file/bot${token}/${encodedPath}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(fileUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        redirect: 'error',
+      });
+    } catch {
+      throw new OcrError('تعذر تنزيل الملف من خوادم تيليجرام. يرجى إعادة المحاولة.', 502);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new OcrError('تعذر تنزيل الملف من تيليجرام (قد يكون حجمه أكبر من حد البوت).', 502);
+    }
+
+    const contentLength = Number.parseInt(response.headers.get('content-length') ?? '', 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_OCR_FILE_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new OcrError(
+        `حجم الملف يتجاوز الحد المسموح (${Math.round(MAX_OCR_FILE_BYTES / (1024 * 1024))} MB).`,
+        413
+      );
+    }
+
+    if (!response.body) {
+      throw new OcrError('الملف المستلم من تيليجرام فارغ.', 400);
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_OCR_FILE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new OcrError(
+            `حجم الملف يتجاوز الحد المسموح (${Math.round(MAX_OCR_FILE_BYTES / (1024 * 1024))} MB).`,
+            413
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  private async sendPlainTextWithRetry(
+    ctx: Context,
+    chatId: number,
+    text: string,
+    replyToMessageId?: number
+  ): Promise<void> {
+    const send = () =>
+      ctx.api.sendMessage(chatId, text, {
+        link_preview_options: { is_disabled: true },
+        reply_parameters: replyToMessageId ? { message_id: replyToMessageId } : undefined,
+      });
+
+    try {
+      await send();
+    } catch (err) {
+      const retryAfter =
+        err &&
+        typeof err === 'object' &&
+        'parameters' in err &&
+        typeof (err as { parameters?: { retry_after?: number } }).parameters?.retry_after === 'number'
+          ? (err as { parameters: { retry_after: number } }).parameters.retry_after
+          : 0;
+      if (retryAfter > 0 && retryAfter <= 15) {
+        await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000 + 200));
+        await send();
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private buildSafeTxtFilename(originalName?: string): string {
+    const base = (originalName ?? 'document')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60);
+    return `${base || 'extracted'}_text.txt`;
+  }
+
+  private async handleOcrExtraction(
+    ctx: Context,
+    params: {
+      fileId: string;
+      fileSize?: number;
+      fileName?: string;
+      descriptor: OcrFileDescriptor;
+      kindLabel: string;
+    }
+  ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    const replyToId = ctx.message?.message_id;
+    if (!chatId) return;
+
+    if (!isOcrConfigured()) {
+      await ctx.reply(
+        'ميزة استخراج النص غير مفعّلة حالياً لأن مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم.'
+      );
+      return;
+    }
+
+    const status = await ctx.reply(
+      `جاري قراءة ${params.kindLabel} واستخراج كل المحتوى النصي كاملاً كما هو...`,
+      replyToId ? { reply_parameters: { message_id: replyToId } } : undefined
+    );
+
+    try {
+      const buffer = await this.downloadTelegramFileBuffer(ctx, params.fileId, params.fileSize);
+      const extractedText = await extractVerbatimTextFromBuffer(buffer, params.descriptor);
+
+      if (!extractedText) {
+        await this.safeEditHtml(
+          ctx,
+          status.chat.id,
+          status.message_id,
+          'لم يتم العثور على أي نص واضح داخل هذا الملف.'
+        );
+        return;
+      }
+
+      const chunks = splitTextForTelegram(extractedText);
+      const charCount = extractedText.length;
+
+      // Single message — display verbatim in plain text with zero formatting loss
+      if (chunks.length === 1) {
+        const header = 'النص المستخرج كاملاً كما هو:\n\n';
+        if (header.length + chunks[0].length <= 4090) {
+          await ctx.api
+            .editMessageText(status.chat.id, status.message_id, `${header}${chunks[0]}`, {
+              link_preview_options: { is_disabled: true },
+            })
+            .catch(async () => {
+              await this.sendPlainTextWithRetry(ctx, chatId, `${header}${chunks[0]}`, replyToId);
+            });
+        } else {
+          await ctx.api
+            .editMessageText(status.chat.id, status.message_id, `تم استخراج النص كاملاً (${charCount} حرفاً):`)
+            .catch(() => undefined);
+          await this.sendPlainTextWithRetry(ctx, chatId, chunks[0], replyToId);
+        }
+        return;
+      }
+
+      // Multi-part text (long PDF or dense document)
+      const willTruncateChat = chunks.length > MAX_OCR_TELEGRAM_MESSAGES;
+      const sendCount = Math.min(chunks.length, MAX_OCR_TELEGRAM_MESSAGES);
+      const summaryLine = willTruncateChat
+        ? `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء).\nسأعرض أول ${sendCount} أجزاء هنا وأرفق لك ملفاً نصياً يحتوي على النص الكامل بالكامل:`
+        : `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء):`;
+
+      await ctx.api
+        .editMessageText(status.chat.id, status.message_id, summaryLine, {
+          link_preview_options: { is_disabled: true },
+        })
+        .catch(() => undefined);
+
+      for (let i = 0; i < sendCount; i++) {
+        await this.sendPlainTextWithRetry(ctx, chatId, chunks[i], i === 0 ? replyToId : undefined);
+        if (i + 1 < sendCount) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
+
+      if (chunks.length > 2 || willTruncateChat) {
+        const txtFilename = this.buildSafeTxtFilename(params.fileName);
+        await ctx.api
+          .sendDocument(chatId, new InputFile(Buffer.from(extractedText, 'utf8'), txtFilename), {
+            caption: `الملف النصي الكامل (${charCount} حرفاً)`,
+            reply_parameters: replyToId ? { message_id: replyToId } : undefined,
+          })
+          .catch(() => undefined);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof OcrError
+          ? err.message
+          : 'تعذر استخراج النص من هذا الملف حالياً. يرجى المحاولة مرة أخرى.';
+      await this.safeEditHtml(ctx, status.chat.id, status.message_id, escapeHtml(msg));
+    }
+  }
+
   private registerHandlers(bot: Bot): void {
     const welcomeText =
       '<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n' +
@@ -501,6 +752,7 @@ class TelegramBotManager {
       '  أو أرسل رابط الموقع متبوعاً بكلمة البحث.\n' +
       '• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه لك مباشرة وأستخرج كل الفيديوهات بداخله للمشاهدة أو التحميل.\n' +
       '• <b>جودات التحميل:</b> متوسطة (480p) أو عالية (1080p) فقط.\n' +
+      '• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو داخل البوت.\n' +
       '• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لعرض أو تبديل وضع الخصوصية والوسيط.';
 
     bot.command(['start', 'help'], async (ctx) => {
@@ -637,6 +889,40 @@ class TelegramBotManager {
       } catch {
         await this.safeEditHtml(ctx, status.chat.id, status.message_id, 'حدث خطأ أثناء البحث. يرجى المحاولة مرة أخرى.');
       }
+    });
+
+    // Extract full verbatim text from any photo sent to the bot
+    bot.on('message:photo', async (ctx) => {
+      const photos = ctx.message.photo;
+      if (!photos || photos.length === 0) return;
+      const largest = photos[photos.length - 1];
+      await this.handleOcrExtraction(ctx, {
+        fileId: largest.file_id,
+        fileSize: largest.file_size,
+        fileName: 'photo.jpg',
+        descriptor: { kind: 'image', mimeType: 'image/jpeg' },
+        kindLabel: 'الصورة',
+      });
+    });
+
+    // Extract full verbatim text from PDF or image documents sent to the bot
+    bot.on('message:document', async (ctx) => {
+      const doc = ctx.message.document;
+      if (!doc) return;
+      const descriptor = resolveSupportedOcrMime(doc.mime_type, doc.file_name);
+      if (!descriptor) {
+        await ctx.reply(
+          'لاستخراج النص، يرجى إرسال صورة (JPG / PNG / WebP / GIF / BMP / TIFF / HEIC) أو ملف PDF فقط.'
+        );
+        return;
+      }
+      await this.handleOcrExtraction(ctx, {
+        fileId: doc.file_id,
+        fileSize: doc.file_size,
+        fileName: doc.file_name,
+        descriptor,
+        kindLabel: descriptor.kind === 'document' ? 'ملف PDF' : 'الصورة',
+      });
     });
 
     bot.on('callback_query:data', async (ctx) => {

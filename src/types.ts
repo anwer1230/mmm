@@ -100,6 +100,7 @@ export interface BotRuntimeStatus {
     ytdlpAvailable: boolean;
     ytdlpVersion: string | null;
     ffmpegAvailable: boolean;
+    ocrConfigured: boolean;
   };
   limits: {
     telegramMaxUploadMb: number;

@@ -202,6 +202,23 @@ export function BotSetupView() {
               </div>
 
               <div className="flex items-center justify-between gap-4 py-3">
+                <dt className="text-slate-600">استخراج النص (صور وPDF)</dt>
+                <dd className="text-xs font-semibold">
+                  {status.engines.ocrConfigured ? (
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      مفعّل
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-amber-700">
+                      <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                      يتطلب GEMINI_API_KEY
+                    </span>
+                  )}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 py-3">
                 <dt className="text-slate-600">حد الرفع داخل محادثة تيليجرام</dt>
                 <dd className="font-mono text-xs text-slate-800 tabular-nums" dir="ltr">
                   {status.limits.telegramMaxUploadMb} MB
@@ -407,6 +424,11 @@ export function BotSetupView() {
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">TELEGRAM_BOT_TOKEN</td>
                 <td className="px-4 py-3 font-medium text-slate-900 whitespace-nowrap">مطلوب للبوت</td>
                 <td className="px-4 py-3 text-slate-600">توكن البوت الجديد من BotFather لتشغيل الاستقبال والرد في تيليجرام.</td>
+              </tr>
+              <tr>
+                <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">GEMINI_API_KEY</td>
+                <td className="px-4 py-3 font-medium text-slate-900 whitespace-nowrap">لاستخراج النص</td>
+                <td className="px-4 py-3 text-slate-600">مفتاح Gemini على الخادم لاستخراج النص الكامل حرفياً من الصور وملفات PDF المرسلة للبوت.</td>
               </tr>
               <tr>
                 <td className="px-4 py-3 font-mono text-xs text-slate-900" dir="ltr">TELEGRAM_MODE</td>
