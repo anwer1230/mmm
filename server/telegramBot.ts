@@ -1,8 +1,15 @@
-import { Bot, InlineKeyboard, InputFile, webhookCallback } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, Keyboard, webhookCallback } from 'grammy';
 import type { Context } from 'grammy';
 import type { RequestHandler } from 'express';
 import { CACHE_TTL_MS, mediaCache } from './cache.ts';
 import { getPrivacyModeDefault } from './config.ts';
+import {
+  buildExportFilename,
+  generateDocxBuffer,
+  generatePdfBuffer,
+} from './docGenerator.ts';
+import type { DocExportFormat, DocumentTextBlock } from './docGenerator.ts';
+import { docSessions } from './docSessions.ts';
 import {
   MAX_CONCURRENT_DOWNLOADS,
   MAX_PLAYLIST_ITEMS,
@@ -39,8 +46,11 @@ import {
 import type { BotRuntimeStatus, Quality, VideoItem } from './types.ts';
 
 const TELEGRAM_PAGE_SIZE = 8;
+const DOC_LIST_PAGE_SIZE = 8;
 const DEFAULT_BOT_USERNAME = 'Downloadanwer_bot';
 const MAX_USER_PREFS = 5000;
+const BTN_START_SELECT = 'تحديد نصوص لتحويلها';
+const BTN_APPROVE_CONVERT = 'موافقة وتحويل';
 
 class TelegramBotManager {
   private bot: Bot | null = null;
@@ -683,6 +693,10 @@ class TelegramBotManager {
 
       const chunks = splitTextForTelegram(extractedText);
       const charCount = extractedText.length;
+      const userKey = docSessions.makeUserKey(chatId, ctx.from?.id);
+      const docLabel = params.fileName && params.fileName !== 'photo.jpg' ? params.fileName : `نص ${params.kindLabel}`;
+      const snippet = docSessions.rememberRecentText(userKey, extractedText, docLabel);
+      const quickKb = this.buildOcrQuickKeyboard(snippet.id);
 
       // Single message — display verbatim in plain text with zero formatting loss
       if (chunks.length === 1) {
@@ -691,47 +705,69 @@ class TelegramBotManager {
           await ctx.api
             .editMessageText(status.chat.id, status.message_id, `${header}${chunks[0]}`, {
               link_preview_options: { is_disabled: true },
+              reply_markup: quickKb,
             })
             .catch(async () => {
               await this.sendPlainTextWithRetry(ctx, chatId, `${header}${chunks[0]}`, replyToId);
+              await ctx.api
+                .sendMessage(chatId, 'هل تريد تحويل هذا النص أو إضافته إلى ملف؟', {
+                  reply_markup: quickKb,
+                })
+                .catch(() => undefined);
             });
         } else {
           await ctx.api
             .editMessageText(status.chat.id, status.message_id, `تم استخراج النص كاملاً (${charCount} حرفاً):`)
             .catch(() => undefined);
           await this.sendPlainTextWithRetry(ctx, chatId, chunks[0], replyToId);
+          await ctx.api
+            .sendMessage(chatId, 'تحويل هذا النص أو إضافته لقائمة التحديد:', {
+              reply_markup: quickKb,
+            })
+            .catch(() => undefined);
         }
-        return;
-      }
+      } else {
+        // Multi-part text (long PDF or dense document)
+        const willTruncateChat = chunks.length > MAX_OCR_TELEGRAM_MESSAGES;
+        const sendCount = Math.min(chunks.length, MAX_OCR_TELEGRAM_MESSAGES);
+        const summaryLine = willTruncateChat
+          ? `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء).\nسأعرض أول ${sendCount} أجزاء هنا وأرفق لك ملفاً نصياً يحتوي على النص الكامل بالكامل:`
+          : `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء):`;
 
-      // Multi-part text (long PDF or dense document)
-      const willTruncateChat = chunks.length > MAX_OCR_TELEGRAM_MESSAGES;
-      const sendCount = Math.min(chunks.length, MAX_OCR_TELEGRAM_MESSAGES);
-      const summaryLine = willTruncateChat
-        ? `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء).\nسأعرض أول ${sendCount} أجزاء هنا وأرفق لك ملفاً نصياً يحتوي على النص الكامل بالكامل:`
-        : `تم استخراج النص كاملاً (${charCount} حرفاً · ${chunks.length} أجزاء):`;
-
-      await ctx.api
-        .editMessageText(status.chat.id, status.message_id, summaryLine, {
-          link_preview_options: { is_disabled: true },
-        })
-        .catch(() => undefined);
-
-      for (let i = 0; i < sendCount; i++) {
-        await this.sendPlainTextWithRetry(ctx, chatId, chunks[i], i === 0 ? replyToId : undefined);
-        if (i + 1 < sendCount) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-      }
-
-      if (chunks.length > 2 || willTruncateChat) {
-        const txtFilename = this.buildSafeTxtFilename(params.fileName);
         await ctx.api
-          .sendDocument(chatId, new InputFile(Buffer.from(extractedText, 'utf8'), txtFilename), {
-            caption: `الملف النصي الكامل (${charCount} حرفاً)`,
-            reply_parameters: replyToId ? { message_id: replyToId } : undefined,
+          .editMessageText(status.chat.id, status.message_id, summaryLine, {
+            link_preview_options: { is_disabled: true },
           })
           .catch(() => undefined);
+
+        for (let i = 0; i < sendCount; i++) {
+          await this.sendPlainTextWithRetry(ctx, chatId, chunks[i], i === 0 ? replyToId : undefined);
+          if (i + 1 < sendCount) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        }
+
+        if (chunks.length > 2 || willTruncateChat) {
+          const txtFilename = this.buildSafeTxtFilename(params.fileName);
+          await ctx.api
+            .sendDocument(chatId, new InputFile(Buffer.from(extractedText, 'utf8'), txtFilename), {
+              caption: `الملف النصي الكامل (${charCount} حرفاً)`,
+              reply_parameters: replyToId ? { message_id: replyToId } : undefined,
+            })
+            .catch(() => undefined);
+        }
+
+        await ctx.api
+          .sendMessage(chatId, 'تحويل هذا النص المستخرج إلى Word / PDF أو إضافته إلى قائمة التحديد:', {
+            reply_markup: quickKb,
+          })
+          .catch(() => undefined);
+      }
+
+      // If user is currently selecting texts for a combined document, auto-include this OCR text
+      if (docSessions.isSelecting(userKey)) {
+        docSessions.addText(userKey, extractedText, docLabel, true, snippet.id);
+        await this.sendFreshSelectionMessage(ctx, chatId, userKey, 'تمت إضافة النص المستخرج تلقائياً إلى قائمتك.');
       }
     } catch (err) {
       const msg =
@@ -739,6 +775,168 @@ class TelegramBotManager {
           ? err.message
           : 'تعذر استخراج النص من هذا الملف حالياً. يرجى المحاولة مرة أخرى.';
       await this.safeEditHtml(ctx, status.chat.id, status.message_id, escapeHtml(msg));
+    }
+  }
+
+  private buildPersistentKeyboard(): Keyboard {
+    return new Keyboard()
+      .text(BTN_START_SELECT)
+      .text(BTN_APPROVE_CONVERT)
+      .resized()
+      .persistent();
+  }
+
+  private buildOcrQuickKeyboard(snippetId: string): InlineKeyboard {
+    return new InlineKeyboard()
+      .text('تحويل إلى Word', `ds|qdocx|${snippetId}`)
+      .text('تحويل إلى PDF', `ds|qpdf|${snippetId}`)
+      .row()
+      .text('إضافة إلى تحديد النصوص', `ds|add|${snippetId}`);
+  }
+
+  private buildDocSelectionPayload(
+    userKey: string,
+    page = 0,
+    note?: string
+  ): { text: string; keyboard: InlineKeyboard } {
+    const session = docSessions.getSession(userKey);
+    const items = session?.items ?? [];
+    const selectedItems = items.filter((it) => it.selected);
+    const totalChars = selectedItems.reduce((sum, it) => sum + it.text.length, 0);
+    const selecting = session?.selecting === true;
+
+    const totalPages = Math.max(1, Math.ceil(items.length / DOC_LIST_PAGE_SIZE));
+    const safePage = Math.min(Math.max(0, page), totalPages - 1);
+    const start = safePage * DOC_LIST_PAGE_SIZE;
+    const slice = items.slice(start, start + DOC_LIST_PAGE_SIZE);
+
+    const kb = new InlineKeyboard();
+    slice.forEach((item, idx) => {
+      const num = start + idx + 1;
+      const mark = item.selected ? '☑️' : '⬜';
+      const cleanLabel = item.label.replace(/\s+/g, ' ').trim();
+      const maxLen = 36;
+      const short = cleanLabel.length > maxLen ? `${cleanLabel.slice(0, maxLen - 1)}…` : cleanLabel;
+      kb.text(`${mark} ${num}. ${short}`, `dst|${item.id}|${safePage}`).row();
+    });
+
+    if (totalPages > 1) {
+      if (safePage > 0) kb.text('السابق', `dsp|${safePage - 1}`);
+      kb.text(`${safePage + 1} / ${totalPages}`, 'noop');
+      if (safePage < totalPages - 1) kb.text('التالي', `dsp|${safePage + 1}`);
+      kb.row();
+    }
+
+    if (items.length > 0) {
+      kb.text('تحديد الكل', `dsa|1|${safePage}`).text('إلغاء التحديد', `dsa|0|${safePage}`).row();
+      kb.text('حذف الأخير', `dsr|last|${safePage}`).text('مسح القائمة', 'dsr|all').row();
+    }
+
+    kb.text(`موافقة وتحويل (${selectedItems.length})`, 'dsm|fmt').row();
+    if (selecting) {
+      kb.text('إغلاق وضع التحديد', 'ds|stop');
+    } else {
+      kb.text('تفعيل وضع التحديد لإضافة نصوص', 'ds|start');
+    }
+
+    const noteLine = note ? `\n\n<i>${escapeHtml(note)}</i>` : '';
+    const statusLine = selecting
+      ? 'وضع التحديد <b>مفعّل الآن</b>: أي نص ترسله أو تعيد توجيهه من داخل المحادثة يُضاف تلقائياً للقائمة.'
+      : 'وضع التحديد متوقف حالياً.';
+
+    const bodyLine =
+      items.length === 0
+        ? 'لم تتم إضافة أي نصوص بعد.\nأرسل أو أعد توجيه (Forward) النصوص التي تريد تحويلها هنا.'
+        : `المحدد حالياً: <b>${selectedItems.length}</b> من <b>${items.length}</b> نص (<b>${totalChars}</b> حرفاً).\nاضغط على أي نص أدناه لتحديده أو إلغاء تحديده، ثم اضغط <b>موافقة وتحويل</b>.`;
+
+    return {
+      text: `<b>تحديد النصوص وتحويلها إلى Word / PDF</b>\n${statusLine}\n\n${bodyLine}${noteLine}`,
+      keyboard: kb,
+    };
+  }
+
+  private buildDocFormatPayload(
+    selectedCount: number,
+    totalChars: number
+  ): { text: string; keyboard: InlineKeyboard } {
+    const kb = new InlineKeyboard()
+      .text('تحويل إلى Word (.docx)', 'dexp|docx')
+      .text('تحويل إلى PDF (.pdf)', 'dexp|pdf')
+      .row()
+      .text('تحويل لكلاهما (Word + PDF)', 'dexp|both')
+      .row()
+      .text('رجوع لتعديل التحديد', 'ds|open|0');
+
+    return {
+      text:
+        `<b>اختر صيغة الملف المطلوب</b>\n\n` +
+        `النصوص المحددة: <b>${selectedCount}</b> نص · إجمالي <b>${totalChars}</b> حرفاً.\n` +
+        `اضغط على الصيغة لتحويل النصوص المحددة فوراً وإرسال الملف داخل المحادثة:`,
+      keyboard: kb,
+    };
+  }
+
+  private async sendFreshSelectionMessage(
+    ctx: Context,
+    chatId: number,
+    userKey: string,
+    note?: string
+  ): Promise<void> {
+    const payload = this.buildDocSelectionPayload(userKey, 0, note);
+    const sent = await ctx.api.sendMessage(chatId, payload.text, {
+      parse_mode: 'HTML',
+      reply_markup: payload.keyboard,
+      link_preview_options: { is_disabled: true },
+    });
+    docSessions.setControlMessageId(userKey, sent.message_id);
+  }
+
+  private async exportBlocksToChat(
+    ctx: Context,
+    chatId: number,
+    blocks: DocumentTextBlock[],
+    mode: DocExportFormat | 'both',
+    opts?: { statusMessageId?: number; title?: string; afterExportKeyboard?: InlineKeyboard }
+  ): Promise<void> {
+    const totalChars = blocks.reduce((sum, b) => sum + b.text.length, 0);
+    const docTitle = opts?.title || 'النصوص المحددة';
+    const label =
+      mode === 'docx'
+        ? 'ملف Word (.docx)'
+        : mode === 'pdf'
+          ? 'ملف PDF (.pdf)'
+          : 'ملفي Word وPDF';
+
+    let statusMsgId = opts?.statusMessageId;
+    if (statusMsgId) {
+      await this.safeEditHtml(ctx, chatId, statusMsgId, `جاري إنشاء <b>${label}</b> (${totalChars} حرفاً)...`);
+    } else {
+      const sent = await ctx.api.sendMessage(chatId, `جاري إنشاء <b>${label}</b> (${totalChars} حرفاً)...`, {
+        parse_mode: 'HTML',
+      });
+      statusMsgId = sent.message_id;
+    }
+
+    const formats: DocExportFormat[] = mode === 'both' ? ['docx', 'pdf'] : [mode];
+    for (const fmt of formats) {
+      const buffer =
+        fmt === 'docx'
+          ? await generateDocxBuffer(blocks, docTitle)
+          : await generatePdfBuffer(blocks, docTitle);
+      const filename = buildExportFilename(fmt, docTitle);
+      const fmtLabel = fmt === 'docx' ? 'Word (.docx)' : 'PDF (.pdf)';
+      await ctx.api.sendDocument(chatId, new InputFile(buffer, filename), {
+        caption: `تم التحويل إلى ${fmtLabel} · ${blocks.length} نص · ${totalChars} حرفاً`,
+      });
+    }
+
+    const doneText =
+      formats.length === 2
+        ? `تم إنشاء وإرسال ملفَي <b>Word (.docx)</b> و<b>PDF (.pdf)</b> بنجاح (${blocks.length} نص).`
+        : `تم إنشاء وإرسال ملف <b>${formats[0] === 'docx' ? 'Word (.docx)' : 'PDF (.pdf)'}</b> بنجاح (${blocks.length} نص).`;
+
+    if (statusMsgId) {
+      await this.safeEditHtml(ctx, chatId, statusMsgId, doneText, opts?.afterExportKeyboard);
     }
   }
 
@@ -753,10 +951,30 @@ class TelegramBotManager {
       '• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه لك مباشرة وأستخرج كل الفيديوهات بداخله للمشاهدة أو التحميل.\n' +
       '• <b>جودات التحميل:</b> متوسطة (480p) أو عالية (1080p) فقط.\n' +
       '• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو داخل البوت.\n' +
-      '• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لعرض أو تبديل وضع الخصوصية والوسيط.';
+      '• <b>تحديد النصوص وتحويلها إلى Word / PDF:</b> اضغط زر <b>«تحديد نصوص لتحويلها»</b> أو الأمر /select لاختيار أي نصوص من المحادثة وتحويلها مباشرة إلى ملف Word أو PDF.\n' +
+      '• <b>الأوامر:</b> /select لتحديد وتحويل النصوص · /translated لتبديل أولوية المترجم · /privacy لعرض أو تبديل وضع الخصوصية والوسيط.';
 
     bot.command(['start', 'help'], async (ctx) => {
-      await ctx.reply(welcomeText, { parse_mode: 'HTML' });
+      const isPrivate = ctx.chat.type === 'private';
+      const inlineKb = new InlineKeyboard()
+        .text('تحديد نصوص لتحويلها (Word / PDF)', 'ds|start')
+        .row()
+        .text('تبديل أولوية المترجم', 'cmd|tr');
+      await ctx.reply(welcomeText, {
+        parse_mode: 'HTML',
+        reply_markup: isPrivate ? this.buildPersistentKeyboard() : inlineKb,
+      });
+      if (isPrivate) {
+        await ctx.reply('اضغط لبدء تحديد نصوص من المحادثة وتحويلها إلى ملف Word أو PDF:', {
+          reply_markup: inlineKb,
+        });
+      }
+    });
+
+    bot.command(['select', 'doc', 'word', 'pdf'], async (ctx) => {
+      const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
+      docSessions.startSelection(userKey);
+      await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
     });
 
     bot.command('privacy', async (ctx) => {
@@ -812,6 +1030,51 @@ class TelegramBotManager {
     bot.on('message:text', async (ctx) => {
       const rawText = ctx.message.text.trim();
       if (!rawText) return;
+
+      const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
+
+      // Persistent reply-keyboard buttons
+      if (rawText === BTN_START_SELECT) {
+        docSessions.startSelection(userKey);
+        await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
+        return;
+      }
+
+      if (rawText === BTN_APPROVE_CONVERT) {
+        const selected = docSessions.getSelectedEntries(userKey);
+        if (selected.length === 0) {
+          docSessions.startSelection(userKey);
+          await this.sendFreshSelectionMessage(
+            ctx,
+            ctx.chat.id,
+            userKey,
+            'حدد نصاً واحداً على الأقل أو أرسل نصوصاً هنا أولاً ثم اضغط موافقة وتحويل.'
+          );
+          return;
+        }
+        const totalChars = selected.reduce((sum, it) => sum + it.text.length, 0);
+        const fmtPayload = this.buildDocFormatPayload(selected.length, totalChars);
+        await ctx.reply(fmtPayload.text, {
+          parse_mode: 'HTML',
+          reply_markup: fmtPayload.keyboard,
+        });
+        return;
+      }
+
+      // While selection mode is active, capture every sent or forwarded text straight into the basket
+      if (docSessions.isSelecting(userKey)) {
+        const saved = docSessions.rememberRecentText(userKey, rawText);
+        const added = docSessions.addText(userKey, rawText, saved.label, true, saved.id);
+        await this.sendFreshSelectionMessage(
+          ctx,
+          ctx.chat.id,
+          userKey,
+          added
+            ? 'تمت إضافة النص وتحديده تلقائياً.'
+            : 'وصلت إلى الحد الأقصى للقائمة؛ اضغط موافقة وتحويل أو امسح بعض العناصر.'
+        );
+        return;
+      }
 
       const isPrivate = ctx.chat.type === 'private';
       const preferTranslated = this.getPreferTranslated(ctx.from?.id);
@@ -943,6 +1206,183 @@ class TelegramBotManager {
       }
 
       await ctx.answerCallbackQuery();
+
+      const userKey = docSessions.makeUserKey(msg.chat.id, ctx.from?.id);
+
+      // Toggle translated preference shortcut from /start
+      if (action === 'cmd' && parts[1] === 'tr') {
+        const userId = ctx.from?.id;
+        if (!userId) return;
+        const next = !this.getPreferTranslated(userId);
+        this.setPreferTranslated(userId, next);
+        await ctx.reply(
+          next
+            ? 'تم <b>تفعيل</b> أولوية النسخ المترجمة تلقائياً في نتائج البحث.'
+            : 'تم <b>إيقاف</b> أولوية النسخ المترجمة (ترتيب عام).',
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+
+      // Interactive document selection controls: ds|...
+      if (action === 'ds') {
+        const sub = parts[1];
+        if (sub === 'start') {
+          docSessions.startSelection(userKey);
+          const payload = this.buildDocSelectionPayload(userKey, 0);
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        if (sub === 'stop') {
+          docSessions.stopSelection(userKey);
+          const payload = this.buildDocSelectionPayload(
+            userKey,
+            0,
+            'تم إغلاق وضع التحديد. عاد البوت الآن للبحث العادي عن الفيديو.'
+          );
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        if (sub === 'open') {
+          const page = Number.parseInt(parts[2] ?? '0', 10) || 0;
+          const payload = this.buildDocSelectionPayload(userKey, page);
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        if (sub === 'add' && parts[2]) {
+          const snippet = docSessions.getRecentById(userKey, parts[2]);
+          if (!snippet) {
+            await ctx.reply('انتهت صلاحية هذا النص. أعد إرسال الصورة أو الملف ثم أضفه للتحديد.');
+            return;
+          }
+          docSessions.startSelection(userKey);
+          docSessions.addText(userKey, snippet.text, snippet.label, true, snippet.id);
+          await this.sendFreshSelectionMessage(ctx, msg.chat.id, userKey, 'تمت إضافة النص إلى قائمة التحديد.');
+          return;
+        }
+        if ((sub === 'qdocx' || sub === 'qpdf') && parts[2]) {
+          const snippet = docSessions.getRecentById(userKey, parts[2]);
+          if (!snippet) {
+            await ctx.reply('انتهت صلاحية هذا النص. أعد إرسال الصورة أو الملف لتحويله.');
+            return;
+          }
+          const fmt: DocExportFormat = sub === 'qdocx' ? 'docx' : 'pdf';
+          try {
+            await this.exportBlocksToChat(
+              ctx,
+              msg.chat.id,
+              [{ label: snippet.label, text: snippet.text }],
+              fmt,
+              { title: snippet.label }
+            );
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : 'تعذر تحويل النص إلى ملف حالياً.';
+            await ctx.reply(errMsg);
+          }
+          return;
+        }
+      }
+
+      // Toggle individual snippet checkbox: dst|<snippetId>|<page>
+      if (action === 'dst' && parts[1]) {
+        const page = Number.parseInt(parts[2] ?? '0', 10) || 0;
+        docSessions.toggleItemById(userKey, parts[1]);
+        const payload = this.buildDocSelectionPayload(userKey, page);
+        await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+        return;
+      }
+
+      // Paginate selection list: dsp|<page>
+      if (action === 'dsp') {
+        const page = Number.parseInt(parts[1] ?? '0', 10) || 0;
+        const payload = this.buildDocSelectionPayload(userKey, page);
+        await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+        return;
+      }
+
+      // Select all / deselect all: dsa|<1|0>|<page>
+      if (action === 'dsa') {
+        const page = Number.parseInt(parts[2] ?? '0', 10) || 0;
+        docSessions.setAllSelected(userKey, parts[1] === '1');
+        const payload = this.buildDocSelectionPayload(userKey, page);
+        await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+        return;
+      }
+
+      // Remove last or clear all: dsr|<last|all>[|<page>]
+      if (action === 'dsr') {
+        if (parts[1] === 'all') {
+          docSessions.clearSession(userKey);
+          docSessions.startSelection(userKey);
+          // Clear pre-loaded recents inside this fresh clear action
+          const session = docSessions.getSession(userKey);
+          if (session) session.items = [];
+          const payload = this.buildDocSelectionPayload(userKey, 0, 'تم مسح جميع النصوص من القائمة.');
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        const page = Number.parseInt(parts[2] ?? '0', 10) || 0;
+        docSessions.removeLast(userKey);
+        const payload = this.buildDocSelectionPayload(userKey, page);
+        await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+        return;
+      }
+
+      // Approve selection -> choose Word or PDF: dsm|fmt
+      if (action === 'dsm' && parts[1] === 'fmt') {
+        const selected = docSessions.getSelectedEntries(userKey);
+        if (selected.length === 0) {
+          const payload = this.buildDocSelectionPayload(
+            userKey,
+            0,
+            'يرجى تحديد نص واحد على الأقل قبل الموافقة والتحويل.'
+          );
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        const totalChars = selected.reduce((sum, it) => sum + it.text.length, 0);
+        const fmtPayload = this.buildDocFormatPayload(selected.length, totalChars);
+        await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, fmtPayload.text, fmtPayload.keyboard);
+        return;
+      }
+
+      // Execute Word / PDF / Both export: dexp|<docx|pdf|both>
+      if (action === 'dexp') {
+        const mode = parts[1];
+        if (mode !== 'docx' && mode !== 'pdf' && mode !== 'both') return;
+        const selected = docSessions.getSelectedEntries(userKey);
+        if (selected.length === 0) {
+          const payload = this.buildDocSelectionPayload(
+            userKey,
+            0,
+            'انتهت صلاحية القائمة أو لا توجد نصوص محددة. حدد نصوصاً ثم أعد المحاولة.'
+          );
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);
+          return;
+        }
+        docSessions.stopSelection(userKey);
+        const afterKb = new InlineKeyboard()
+          .text('تعديل التحديد أو صيغة أخرى', 'ds|open|0')
+          .row()
+          .text('مسح القائمة وبدء جديد', 'dsr|all');
+        try {
+          await this.exportBlocksToChat(
+            ctx,
+            msg.chat.id,
+            selected.map((it) => ({ label: it.label, text: it.text })),
+            mode,
+            {
+              statusMessageId: msg.message_id,
+              title: selected.length === 1 ? selected[0].label : 'النصوص المحددة',
+              afterExportKeyboard: afterKb,
+            }
+          );
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'تعذر إنشاء الملف حالياً. يرجى المحاولة مرة أخرى.';
+          await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, escapeHtml(errMsg), afterKb);
+        }
+        return;
+      }
 
       // Toggle preferTranslated on an active search list: tr|<playlistId>
       if (action === 'tr') {
