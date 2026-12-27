@@ -1,10 +1,12 @@
 # Render Blueprint — https://render.com/docs/blueprint-spec
 # All secret values are intentionally omitted from this file.
 # Set secret values inside the Render dashboard (Environment) during setup.
+# Note: Make sure Render is connected to https://github.com/anwer1230/mmm (branch: main).
 services:
   - type: web
     name: anwer-media-bot
     runtime: docker
+    branch: main
     dockerfilePath: ./Dockerfile
     dockerContext: .
     plan: free
@@ -13,6 +15,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: PORT
+        value: "10000"
+      - key: YT_DLP_PATH
+        value: /usr/local/bin/yt-dlp
       - key: TELEGRAM_MODE
         value: webhook
       - key: PRIVACY_MODE_DEFAULT
@@ -29,7 +35,9 @@ services:
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
-      # Optional secrets — leave UNSET unless you own a real working proxy (never copy example URLs):
-      # - OUTBOUND_PROXY_URL       (real proxy only, e.g. socks5h or http)
+      # Auto-injected by Render (do NOT set manually):
+      # - RENDER_EXTERNAL_URL      (used automatically for Webhook + /watch Mini App links)
+      # Optional vars — leave UNSET unless needed:
+      # - PUBLIC_BASE_URL          (only if you attach a custom HTTPS domain)
+      # - OUTBOUND_PROXY_URL       (real proxy URL only, e.g. socks5h:// or http://)
       # - OUTBOUND_PROXIES_JSON    (JSON array of backup real proxies for failover)
-      # - PUBLIC_BASE_URL          (only if you attach a custom domain; defaults to RENDER_EXTERNAL_URL)
