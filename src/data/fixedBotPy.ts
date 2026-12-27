@@ -1160,16 +1160,52 @@ async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_ba
     await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
+def _build_main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 بحث عن فيديو / فتح موقع", callback_data="cmd|search")],
+        [InlineKeyboardButton("🖼️ استخراج نص من صورة أو PDF", callback_data="cmd|ocr")],
+        [
+            InlineKeyboardButton("🌐 أولوية المترجم", callback_data="cmd|tr"),
+            InlineKeyboardButton("🛡️ الخصوصية والوسيط", callback_data="cmd|privacy"),
+        ],
+    ])
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat and chat.type == "private":
+        try:
+            from telegram import MenuButtonCommands
+            await context.bot.set_chat_menu_button(chat_id=chat.id, menu_button=MenuButtonCommands())
+        except Exception:
+            pass
     await update.message.reply_text(
-        "<b>أهلاً بك في المتصفح ومحمل الفيديو الشامل</b>\n\n"
+        "<b>🏠 القائمة الرئيسية — المتصفح ومحمل الفيديو الشامل</b>\n\n"
         "• <b>اكتب اسم أي مقطع أو فيلم:</b> سأصحح الاسم تلقائياً وأبحث في <b>كل المواقع كافة</b> مع إعطاء الأولوية للنسخ <b>المترجمة</b>.\n"
         "• <b>ابحث داخل موقع محدد:</b> <code>site:youtube.com شرح بايثون</code> أو <code>شرح بايثون | youtube.com</code> أو رابط متبوع بكلمة بحث.\n"
         "• <b>أرسل عنوان موقع أو رابط:</b> مثل <code>vimeo.com</code> أو رابطاً كاملاً — سأفتحه مباشرة وأستخرج فيديوهاته للمشاهدة أو التحميل (متوسط / عالي فقط).\n"
         "• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو.\n"
-        "• <b>تحديد النصوص وتحويلها إلى Word / PDF:</b> مدعومة بالكامل عبر أزرار المحادثة في الخادم الرئيسي (Node.js).\n"
-        "• <b>الأوامر:</b> /translated لتبديل أولوية المترجم · /privacy لحالة أو تبديل وضع الخصوصية والوسيط.",
+        "• <b>الأوامر:</b> /menu القائمة · /search بحث · /ocr استخراج نص · /translated المترجم · /privacy الخصوصية.",
         parse_mode="HTML",
+        reply_markup=_build_main_menu_keyboard(),
+    )
+
+
+async def ocr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "<b>🖼️ استخراج النص الكامل من الصور وملفات PDF</b>\n\n"
+        "أرسل الآن أي صورة أو ملف PDF مباشرة في المحادثة وسأستخرج لك كامل محتواه النصي كما هو.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cmd|menu")]]),
+    )
+
+
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "<b>🔎 البحث الذكي وفتح المواقع</b>\n\n"
+        "اكتب اسم الفيديو أو الفيلم مباشرة، أو استخدم <code>site:youtube.com شرح</code>، أو أرسل رابط الموقع مثل <code>vimeo.com</code>.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cmd|menu")]]),
     )
 
 
@@ -1275,6 +1311,44 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = query.data.split("|")
     action = parts[0]
     is_private = update.effective_chat.type == "private"
+
+    if action == "cmd":
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "menu":
+            await query.message.reply_text(
+                "<b>🏠 القائمة الرئيسية — اختر الوظيفة المطلوبة:</b>",
+                parse_mode="HTML",
+                reply_markup=_build_main_menu_keyboard(),
+            )
+            return
+        if sub == "ocr":
+            await query.message.reply_text(
+                "<b>🖼️ استخراج النص الكامل من الصور وملفات PDF</b>\n\nأرسل الآن أي صورة أو ملف PDF مباشرة في المحادثة.",
+                parse_mode="HTML",
+            )
+            return
+        if sub == "search":
+            await query.message.reply_text(
+                "<b>🔎 البحث الذكي وفتح المواقع</b>\n\nاكتب اسم الفيديو أو الفيلم أو أرسل رابط الموقع مباشرة.",
+                parse_mode="HTML",
+            )
+            return
+        if sub == "tr":
+            next_pref = not context.user_data.get("prefer_translated", True)
+            context.user_data["prefer_translated"] = next_pref
+            await query.message.reply_text(
+                "تم <b>تفعيل</b> أولوية النسخ المترجمة." if next_pref else "تم <b>إيقاف</b> أولوية النسخ المترجمة.",
+                parse_mode="HTML",
+            )
+            return
+        if sub == "privacy":
+            enabled = context.user_data.get("privacy_mode", PRIVACY_MODE_DEFAULT)
+            proxy_state = "مفعّل" if OUTBOUND_PROXY_URL else "غير مضبوط (تمر الطلبات عبر IP الخادم نفسه)"
+            await query.message.reply_text(
+                f"<b>حالة الخصوصية والوسيط</b>\n• وضع الخصوصية: <b>{'مفعّل' if enabled else 'متوقف'}</b>\n• البروكسي الخارجي: <b>{proxy_state}</b>",
+                parse_mode="HTML",
+            )
+            return
 
     if action == "tr":
         pl_id = parts[1]
@@ -1571,14 +1645,53 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _register_commands(application: Application):
-    from telegram import BotCommand, MenuButtonCommands
-    await application.bot.set_my_commands([
-        BotCommand("start", "تشغيل البوت وعرض المساعدة"),
-        BotCommand("translated", "تبديل أولوية النسخ المترجمة في البحث"),
-        BotCommand("privacy", "عرض أو تبديل وضع الخصوصية والوسيط"),
-        BotCommand("help", "عرض دليل الاستخدام"),
-    ])
-    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    from telegram import (
+        BotCommand,
+        BotCommandScopeAllGroupChats,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeDefault,
+        MenuButtonCommands,
+    )
+    commands = [
+        BotCommand("menu", "🏠 القائمة الرئيسية وأزرار التحكم"),
+        BotCommand("search", "🔎 بحث عن فيديو أو فتح رابط موقع"),
+        BotCommand("ocr", "🖼️ استخراج نص كامل من صورة أو PDF"),
+        BotCommand("translated", "🌐 أولوية النسخ المترجمة في البحث"),
+        BotCommand("privacy", "🛡️ وضع الخصوصية والوسيط"),
+        BotCommand("help", "❓ دليل الاستخدام والأزرار"),
+        BotCommand("start", "▶️ بدء وتشغيل البوت"),
+    ]
+    for scope, lang in [
+        (BotCommandScopeDefault(), None),
+        (BotCommandScopeAllPrivateChats(), None),
+        (BotCommandScopeAllGroupChats(), None),
+        (BotCommandScopeDefault(), "ar"),
+        (BotCommandScopeAllPrivateChats(), "ar"),
+    ]:
+        try:
+            if lang:
+                await application.bot.set_my_commands(commands, scope=scope, language_code=lang)
+            else:
+                await application.bot.set_my_commands(commands, scope=scope)
+        except Exception:
+            pass
+    try:
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception:
+        pass
+    try:
+        await application.bot.set_my_short_description(
+            "بحث وتحميل فيديو من كل المواقع، استخراج النص من الصور وPDF، مع وضع الخصوصية."
+        )
+        await application.bot.set_my_description(
+            "مرحباً بك في أنور ميديا — المتصفح ومحمل الفيديو الشامل.\n"
+            "• البحث في جميع المواقع مع أولوية النسخ المترجمة\n"
+            "• فتح أي رابط موقع واستخراج فيديوهاته\n"
+            "• استخراج النص الكامل من الصور وملفات PDF\n\n"
+            "اضغط Start أو زر القائمة (Menu) بالأسفل لعرض الأوامر."
+        )
+    except Exception:
+        pass
 
 
 def main():
@@ -1586,7 +1699,9 @@ def main():
         raise RuntimeError("يرجى تعيين BOT_TOKEN أو TELEGRAM_BOT_TOKEN في ملف .env أو متغيرات البيئة.")
     threading.Thread(target=run_web, daemon=True).start()
     application = Application.builder().token(BOT_TOKEN).post_init(_register_commands).build()
-    application.add_handler(CommandHandler(["start", "help"], start))
+    application.add_handler(CommandHandler(["start", "menu", "help"], start))
+    application.add_handler(CommandHandler("search", search_cmd))
+    application.add_handler(CommandHandler("ocr", ocr_cmd))
     application.add_handler(CommandHandler("translated", toggle_translated_cmd))
     application.add_handler(CommandHandler("privacy", privacy_cmd))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))

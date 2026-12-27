@@ -49,18 +49,34 @@ const TELEGRAM_PAGE_SIZE = 8;
 const DOC_LIST_PAGE_SIZE = 8;
 const DEFAULT_BOT_USERNAME = 'Downloadanwer_bot';
 const MAX_USER_PREFS = 5000;
-const BTN_START_SELECT = 'تحديد نصوص لتحويلها';
-const BTN_APPROVE_CONVERT = 'موافقة وتحويل';
+const BTN_START_SELECT = '📝 تحديد نصوص لتحويلها';
+const BTN_START_SELECT_LEGACY = 'تحديد نصوص لتحويلها';
+const BTN_APPROVE_CONVERT = '✅ موافقة وتحويل';
+const BTN_APPROVE_CONVERT_LEGACY = 'موافقة وتحويل';
+const BTN_MAIN_MENU = '🏠 القائمة الرئيسية';
+const BTN_OCR_HELP = '🖼️ استخراج نص صورة/PDF';
+
+const BOT_SHORT_DESCRIPTION =
+  'بحث وتحميل فيديو من كل المواقع، استخراج النص من الصور وPDF، وتحديد النصوص وتحويلها إلى Word وPDF.';
+const BOT_DESCRIPTION =
+  'مرحباً بك في أنور ميديا — المتصفح ومحمل الفيديو الشامل.\n\n' +
+  '• البحث الذكي في جميع المواقع مع أولوية النسخ المترجمة\n' +
+  '• فتح أي رابط موقع واستخراج فيديوهاته للمشاهدة أو التحميل\n' +
+  '• استخراج النص الكامل من الصور وملفات PDF\n' +
+  '• تحديد النصوص من المحادثة وتحويلها إلى Word أو PDF\n\n' +
+  'اضغط Start أو زر القائمة (Menu) بالأسفل لعرض كل الأوامر.';
 
 const BOT_COMMANDS = [
-  { command: 'start', description: 'تشغيل البوت وعرض أزرار التحكم الرئيسية' },
-  { command: 'select', description: 'تحديد نصوص من المحادثة وتحويلها إلى Word / PDF' },
-  { command: 'pdf', description: 'تحديد نصوص وتحويلها إلى ملف PDF' },
-  { command: 'word', description: 'تحديد نصوص وتحويلها إلى ملف Word' },
-  { command: 'doc', description: 'فتح قائمة النصوص المحددة وتحويلها' },
-  { command: 'translated', description: 'تبديل أولوية النسخ المترجمة في البحث' },
-  { command: 'privacy', description: 'عرض أو تبديل وضع الخصوصية والوسيط' },
-  { command: 'help', description: 'عرض دليل الاستخدام والأزرار' },
+  { command: 'menu', description: '🏠 القائمة الرئيسية وأزرار التحكم' },
+  { command: 'search', description: '🔎 بحث عن فيديو أو فتح رابط موقع' },
+  { command: 'select', description: '📝 تحديد نصوص من المحادثة' },
+  { command: 'pdf', description: '📄 تحويل النصوص المحددة إلى PDF' },
+  { command: 'word', description: '📘 تحويل النصوص المحددة إلى Word' },
+  { command: 'ocr', description: '🖼️ استخراج نص كامل من صورة أو PDF' },
+  { command: 'translated', description: '🌐 أولوية النسخ المترجمة في البحث' },
+  { command: 'privacy', description: '🛡️ وضع الخصوصية والوسيط' },
+  { command: 'help', description: '❓ دليل الاستخدام والأزرار' },
+  { command: 'start', description: '▶️ بدء وتشغيل البوت' },
 ];
 
 const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -79,6 +95,7 @@ class TelegramBotManager {
   private handler: RequestHandler | null = null;
   private readonly userPreferTranslated = new Map<number, boolean>();
   private readonly userPrivacyMode = new Map<number, boolean>();
+  private readonly menuButtonSyncedChats = new Set<number>();
 
   private getPreferTranslated(userId?: number): boolean {
     if (!userId) return true;
@@ -269,18 +286,61 @@ class TelegramBotManager {
   }
 
   private async syncBotCommands(bot: Bot): Promise<void> {
+    const commandRegistrations: Array<{
+      scope: { type: 'default' } | { type: 'all_private_chats' } | { type: 'all_group_chats' };
+      language_code?: 'ar';
+    }> = [
+      { scope: { type: 'default' } },
+      { scope: { type: 'all_private_chats' } },
+      { scope: { type: 'all_group_chats' } },
+      { scope: { type: 'default' }, language_code: 'ar' },
+      { scope: { type: 'all_private_chats' }, language_code: 'ar' },
+    ];
+    for (const opts of commandRegistrations) {
+      try {
+        await bot.api.setMyCommands(BOT_COMMANDS, opts);
+      } catch (err) {
+        console.warn(
+          `[telegram-bot] setMyCommands failed (${opts.scope.type}${opts.language_code ? `:${opts.language_code}` : ''}):`,
+          redactSecretsInText(err instanceof Error ? err.message : 'unknown')
+        );
+      }
+    }
     try {
-      await bot.api.setMyCommands(BOT_COMMANDS);
       await bot.api.setChatMenuButton({
         menu_button: { type: 'commands' },
       });
-      console.log(`[telegram-bot] registered ${BOT_COMMANDS.length} commands and menu button for @${this.username}`);
     } catch (err) {
       console.warn(
-        '[telegram-bot] failed to register bot commands:',
+        '[telegram-bot] failed to set global menu button:',
         redactSecretsInText(err instanceof Error ? err.message : 'unknown')
       );
     }
+    try {
+      await bot.api.setMyShortDescription(BOT_SHORT_DESCRIPTION);
+      await bot.api.setMyDescription(BOT_DESCRIPTION);
+    } catch (err) {
+      console.warn(
+        '[telegram-bot] failed to set bot descriptions:',
+        redactSecretsInText(err instanceof Error ? err.message : 'unknown')
+      );
+    }
+    console.log(`[telegram-bot] registered ${BOT_COMMANDS.length} commands, menu button, and descriptions for @${this.username}`);
+  }
+
+  private async ensureChatMenuButton(bot: Bot, chatId: number, force = false): Promise<void> {
+    if (!force && this.menuButtonSyncedChats.has(chatId)) return;
+    if (this.menuButtonSyncedChats.size > MAX_USER_PREFS) {
+      const oldest = this.menuButtonSyncedChats.values().next().value;
+      if (oldest !== undefined) this.menuButtonSyncedChats.delete(oldest);
+    }
+    this.menuButtonSyncedChats.add(chatId);
+    await bot.api
+      .setChatMenuButton({
+        chat_id: chatId,
+        menu_button: { type: 'commands' },
+      })
+      .catch(() => undefined);
   }
 
   private buildOpenUrlButton(kb: InlineKeyboard, label: string, url: string, isPrivate: boolean): void {
@@ -820,8 +880,53 @@ class TelegramBotManager {
     return new Keyboard()
       .text(BTN_START_SELECT)
       .text(BTN_APPROVE_CONVERT)
+      .row()
+      .text(BTN_MAIN_MENU)
+      .text(BTN_OCR_HELP)
       .resized()
       .persistent();
+  }
+
+  private buildMainMenuKeyboard(): InlineKeyboard {
+    return new InlineKeyboard()
+      .text('📝 تحديد نصوص وتحويلها (Word / PDF)', 'ds|new')
+      .row()
+      .text('📄 تحويل إلى PDF', 'cmd|pdf')
+      .text('📘 تحويل إلى Word', 'cmd|word')
+      .row()
+      .text('🖼️ استخراج نص من صورة أو PDF', 'cmd|ocr')
+      .row()
+      .text('🔎 بحث عن فيديو / فتح موقع', 'cmd|search')
+      .row()
+      .text('🌐 أولوية المترجم', 'cmd|tr')
+      .text('🛡️ الخصوصية والوسيط', 'cmd|privacy');
+  }
+
+  private async sendPrivacyStatus(ctx: Context, userId: number): Promise<void> {
+    const enabled = this.getPrivacyMode(userId);
+    const status = getPrivacyRuntimeStatus();
+    const proxyLine = status.proxyConfigured
+      ? `البروكسي الصادر: <b>${status.healthyProxyCount}/${status.proxyCount} جاهز</b> (${escapeHtml(status.proxyProtocols.join(', ').toUpperCase())})`
+      : 'البروكسي الصادر: <b>غير مضبوط</b> (تمر الطلبات عبر IP الخادم نفسه)';
+    const strictLine = status.proxyStrict
+      ? 'عند تعطل البروكسي: <b>توقف صارم (PROXY_STRICT=true)</b>'
+      : 'عند تعطل البروكسي: <b>رجوع تلقائي لاتصال الخادم المباشر</b>';
+    const warnParts: string[] = [];
+    if (status.proxyConfigWarning) warnParts.push(`• ${status.proxyConfigWarning}`);
+    if (status.lastFailureReason) {
+      warnParts.push(`• آخر حالة فشل للبروكسي: ${describeProxyFailureAr(status.lastFailureReason as never)}`);
+    }
+    const warnBlock = warnParts.length ? `\n\n<i>تنبيه:\n${escapeHtml(warnParts.join('\n'))}</i>` : '';
+    await ctx.reply(
+      `<b>حالة الخصوصية والوسيط</b>\n\n` +
+        `• وضع الخصوصية الافتراضي: <b>${enabled ? 'مفعّل' : 'متوقف'}</b>\n` +
+        `• ${proxyLine}\n` +
+        `• ${strictLine}\n` +
+        `• حماية الرجوع المباشر من جهازك: <b>${status.allowDirectFallback ? 'مسموح' : 'يطلب تأكيدك أولاً'}</b>` +
+        `${warnBlock}\n\n` +
+        `تمر عمليات البحث والفحص والتحميل وبث الفيديو والصور المصغّرة تلقائياً عبر الخادم لإخفاء عنوان IP جهازك.`,
+      { parse_mode: 'HTML' }
+    );
   }
 
   private buildOcrQuickKeyboard(snippetId: string): InlineKeyboard {
@@ -990,27 +1095,104 @@ class TelegramBotManager {
       '• <b>جودات التحميل:</b> متوسطة (480p) أو عالية (1080p) فقط.\n' +
       '• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو داخل البوت.\n' +
       '• <b>تحديد النصوص وتحويلها إلى Word / PDF:</b> اضغط زر <b>«تحديد نصوص لتحويلها»</b> أو الأمر /select لاختيار أي نصوص من المحادثة وتحويلها مباشرة إلى ملف Word أو PDF.\n' +
-      '• <b>الأوامر:</b> /select لتحديد وتحويل النصوص · /translated لتبديل أولوية المترجم · /privacy لعرض أو تبديل وضع الخصوصية والوسيط.';
+      '• <b>الأوامر:</b> /menu القائمة الرئيسية · /search بحث أو فتح موقع · /select تحديد وتحويل النصوص · /ocr استخراج نص · /translated أولوية المترجم · /privacy الخصوصية والوسيط.';
 
-    bot.command(['start', 'help'], async (ctx) => {
-      const isPrivate = ctx.chat.type === 'private';
-      const inlineKb = new InlineKeyboard()
-        .text('تحديد نصوص لتحويلها (Word / PDF)', 'ds|new')
-        .row()
-        .text('تبديل أولوية المترجم', 'cmd|tr');
+    const sendMainMenu = async (ctx: Context) => {
+      const isPrivate = ctx.chat?.type === 'private';
+      if (isPrivate && ctx.chat) {
+        await this.ensureChatMenuButton(bot, ctx.chat.id, true);
+      }
+      const inlineKb = this.buildMainMenuKeyboard();
       await ctx.reply(welcomeText, {
         parse_mode: 'HTML',
         reply_markup: isPrivate ? this.buildPersistentKeyboard() : inlineKb,
       });
       if (isPrivate) {
-        await ctx.reply('اضغط لبدء تحديد نصوص من المحادثة وتحويلها إلى ملف Word أو PDF:', {
+        await ctx.reply('<b>🏠 القائمة الرئيسية — اختر الوظيفة المطلوبة:</b>', {
+          parse_mode: 'HTML',
           reply_markup: inlineKb,
         });
+      }
+    };
+
+    const sendOcrGuide = async (ctx: Context) => {
+      const kb = new InlineKeyboard()
+        .text('📝 تحديد نصوص يدوياً (Word / PDF)', 'ds|new')
+        .row()
+        .text('🏠 القائمة الرئيسية', 'cmd|menu');
+      await ctx.reply(
+        '<b>🖼️ استخراج النص الكامل من الصور وملفات PDF</b>\n\n' +
+          'أرسل الآن أي <b>صورة</b> (JPG / PNG / WebP / GIF / BMP / TIFF / HEIC) أو <b>ملف PDF</b> مباشرة في هذه المحادثة، وسأستخرج لك كامل محتواه النصي حرفياً كما هو مع أزرار تحويل فوري إلى <b>Word</b> أو <b>PDF</b>.',
+        { parse_mode: 'HTML', reply_markup: kb }
+      );
+    };
+
+    const sendSearchGuide = async (ctx: Context) => {
+      const kb = new InlineKeyboard()
+        .text('🌐 تبديل أولوية المترجم', 'cmd|tr')
+        .row()
+        .text('🏠 القائمة الرئيسية', 'cmd|menu');
+      await ctx.reply(
+        '<b>🔎 البحث الذكي وفتح المواقع</b>\n\n' +
+          '• <b>ابحث في جميع المواقع:</b> اكتب اسم الفيديو أو الفيلم مباشرة.\n' +
+          '• <b>ابحث داخل موقع محدد:</b> <code>site:youtube.com شرح بايثون</code> أو <code>شرح بايثون | youtube.com</code>.\n' +
+          '• <b>افتح أي موقع مباشرة:</b> أرسل رابط الموقع أو النطاق مثل <code>vimeo.com</code> لاستخراج فيديوهاته للمشاهدة أو التحميل.',
+        { parse_mode: 'HTML', reply_markup: kb }
+      );
+    };
+
+    bot.command(['start', 'menu', 'help'], async (ctx) => {
+      await sendMainMenu(ctx);
+    });
+
+    bot.command('ocr', async (ctx) => {
+      await sendOcrGuide(ctx);
+    });
+
+    bot.command('search', async (ctx) => {
+      const query = (ctx.match || '').trim();
+      if (!query) {
+        await sendSearchGuide(ctx);
+        return;
+      }
+      const isPrivate = ctx.chat.type === 'private';
+      const preferTranslated = this.getPreferTranslated(ctx.from?.id);
+      const parsed = parseSmartInput(query);
+      if (parsed.kind === 'url') {
+        const status = await ctx.reply('جاري فتح الموقع واستخراج كل ما فيه...');
+        await this.openAndExtractIntoMessage(ctx, status.chat.id, status.message_id, parsed.url, isPrivate);
+        return;
+      }
+      const preview = sanitizeAndFixTitle(parsed.query) || parsed.query;
+      const status = await ctx.reply(
+        `جاري البحث عن: <b>${escapeHtml(preview)}</b>${preferTranslated ? ' (الأولوية للمترجم)' : ''}...`,
+        { parse_mode: 'HTML' }
+      );
+      try {
+        const searchRes = await searchVideosSmart({
+          query: parsed.query,
+          siteDomain: parsed.kind === 'site-search' ? parsed.siteDomain : undefined,
+          sourceUrl: parsed.kind === 'site-search' ? parsed.sourceUrl : undefined,
+          preferTranslated,
+        });
+        if (searchRes.playlist) {
+          const payload = this.buildPlaylistPayload(searchRes.playlist.id, 0, isPrivate);
+          if (payload) {
+            await this.safeEditHtml(ctx, status.chat.id, status.message_id, payload.text, payload.keyboard);
+            return;
+          }
+        }
+        await this.safeEditHtml(ctx, status.chat.id, status.message_id, `لم يتم العثور على نتائج لـ: <b>${escapeHtml(preview)}</b>.`);
+      } catch {
+        await this.safeEditHtml(ctx, status.chat.id, status.message_id, 'حدث خطأ أثناء البحث. يرجى المحاولة مرة أخرى.');
       }
     });
 
     bot.command(['select', 'doc', 'word', 'pdf'], async (ctx) => {
       const isPrivate = ctx.chat.type === 'private';
+      if (isPrivate) {
+        await this.ensureChatMenuButton(bot, ctx.chat.id);
+      }
       const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
       docSessions.startSelection(userKey);
       if (isPrivate) {
@@ -1018,44 +1200,25 @@ class TelegramBotManager {
           reply_markup: this.buildPersistentKeyboard(),
         });
       }
-      await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
+      const cmdRaw = (ctx.message?.text || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
+      const hint = cmdRaw.startsWith('/pdf')
+        ? 'أرسل أو أعد توجيه النصوص التي تريد تحويلها إلى ملف PDF ثم اضغط موافقة وتحويل.'
+        : cmdRaw.startsWith('/word')
+          ? 'أرسل أو أعد توجيه النصوص التي تريد تحويلها إلى ملف Word ثم اضغط موافقة وتحويل.'
+          : undefined;
+      await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey, hint);
     });
 
     bot.command('privacy', async (ctx) => {
       const userId = ctx.from?.id;
       if (!userId) return;
       const arg = (ctx.match || '').trim().toLowerCase();
-      let enabled = this.getPrivacyMode(userId);
       if (arg === 'on' || arg === '1' || arg === 'تفعيل') {
-        enabled = true;
         this.setPrivacyMode(userId, true);
       } else if (arg === 'off' || arg === '0' || arg === 'ايقاف' || arg === 'إيقاف') {
-        enabled = false;
         this.setPrivacyMode(userId, false);
       }
-      const status = getPrivacyRuntimeStatus();
-      const proxyLine = status.proxyConfigured
-        ? `البروكسي الصادر: <b>${status.healthyProxyCount}/${status.proxyCount} جاهز</b> (${escapeHtml(status.proxyProtocols.join(', ').toUpperCase())})`
-        : 'البروكسي الصادر: <b>غير مضبوط</b> (تمر الطلبات عبر IP الخادم نفسه)';
-      const strictLine = status.proxyStrict
-        ? 'عند تعطل البروكسي: <b>توقف صارم (PROXY_STRICT=true)</b>'
-        : 'عند تعطل البروكسي: <b>رجوع تلقائي لاتصال الخادم المباشر</b>';
-      const warnParts: string[] = [];
-      if (status.proxyConfigWarning) warnParts.push(`• ${status.proxyConfigWarning}`);
-      if (status.lastFailureReason) {
-        warnParts.push(`• آخر حالة فشل للبروكسي: ${describeProxyFailureAr(status.lastFailureReason as never)}`);
-      }
-      const warnBlock = warnParts.length ? `\n\n<i>تنبيه:\n${escapeHtml(warnParts.join('\n'))}</i>` : '';
-      await ctx.reply(
-        `<b>حالة الخصوصية والوسيط</b>\n\n` +
-          `• وضع الخصوصية الافتراضي: <b>${enabled ? 'مفعّل' : 'متوقف'}</b>\n` +
-          `• ${proxyLine}\n` +
-          `• ${strictLine}\n` +
-          `• حماية الرجوع المباشر من جهازك: <b>${status.allowDirectFallback ? 'مسموح' : 'يطلب تأكيدك أولاً'}</b>` +
-          `${warnBlock}\n\n` +
-          `تمر عمليات البحث والفحص والتحميل وبث الفيديو والصور المصغّرة تلقائياً عبر الخادم لإخفاء عنوان IP جهازك.`,
-        { parse_mode: 'HTML' }
-      );
+      await this.sendPrivacyStatus(ctx, userId);
     });
 
     bot.command('translated', async (ctx) => {
@@ -1075,17 +1238,37 @@ class TelegramBotManager {
       const rawText = ctx.message.text.trim();
       if (!rawText) return;
 
+      if (ctx.chat.type === 'private') {
+        void this.ensureChatMenuButton(bot, ctx.chat.id);
+      }
+
       const normalizedText = normalizeButtonText(rawText);
       const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
 
       // Persistent reply-keyboard buttons (normalized to strip invisible BiDi markers)
-      if (normalizedText === BTN_START_SELECT) {
+      if (normalizedText === normalizeButtonText(BTN_MAIN_MENU) || normalizedText === 'القائمة الرئيسية') {
+        await sendMainMenu(ctx);
+        return;
+      }
+
+      if (normalizedText === normalizeButtonText(BTN_OCR_HELP) || normalizedText === 'استخراج نص صورة/PDF') {
+        await sendOcrGuide(ctx);
+        return;
+      }
+
+      if (
+        normalizedText === normalizeButtonText(BTN_START_SELECT) ||
+        normalizedText === BTN_START_SELECT_LEGACY
+      ) {
         docSessions.startSelection(userKey);
         await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
         return;
       }
 
-      if (normalizedText === BTN_APPROVE_CONVERT) {
+      if (
+        normalizedText === normalizeButtonText(BTN_APPROVE_CONVERT) ||
+        normalizedText === BTN_APPROVE_CONVERT_LEGACY
+      ) {
         const selected = docSessions.getSelectedEntries(userKey);
         if (selected.length === 0) {
           docSessions.startSelection(userKey);
@@ -1254,19 +1437,52 @@ class TelegramBotManager {
 
       const userKey = docSessions.makeUserKey(msg.chat.id, ctx.from?.id);
 
-      // Toggle translated preference shortcut from /start
-      if (action === 'cmd' && parts[1] === 'tr') {
-        const userId = ctx.from?.id;
-        if (!userId) return;
-        const next = !this.getPreferTranslated(userId);
-        this.setPreferTranslated(userId, next);
-        await ctx.reply(
-          next
-            ? 'تم <b>تفعيل</b> أولوية النسخ المترجمة تلقائياً في نتائج البحث.'
-            : 'تم <b>إيقاف</b> أولوية النسخ المترجمة (ترتيب عام).',
-          { parse_mode: 'HTML' }
-        );
-        return;
+      // Main menu shortcut actions: cmd|...
+      if (action === 'cmd') {
+        const subCmd = parts[1];
+        if (subCmd === 'tr') {
+          const userId = ctx.from?.id;
+          if (!userId) return;
+          const next = !this.getPreferTranslated(userId);
+          this.setPreferTranslated(userId, next);
+          await ctx.reply(
+            next
+              ? 'تم <b>تفعيل</b> أولوية النسخ المترجمة تلقائياً في نتائج البحث.'
+              : 'تم <b>إيقاف</b> أولوية النسخ المترجمة (ترتيب عام).',
+            { parse_mode: 'HTML' }
+          );
+          return;
+        }
+        if (subCmd === 'menu') {
+          await ctx.reply('<b>🏠 القائمة الرئيسية — اختر الوظيفة المطلوبة:</b>', {
+            parse_mode: 'HTML',
+            reply_markup: this.buildMainMenuKeyboard(),
+          });
+          return;
+        }
+        if (subCmd === 'pdf' || subCmd === 'word') {
+          docSessions.startSelection(userKey);
+          const hint =
+            subCmd === 'pdf'
+              ? 'أرسل أو أعد توجيه النصوص التي تريد تحويلها إلى ملف PDF ثم اضغط موافقة وتحويل.'
+              : 'أرسل أو أعد توجيه النصوص التي تريد تحويلها إلى ملف Word ثم اضغط موافقة وتحويل.';
+          await this.sendFreshSelectionMessage(ctx, msg.chat.id, userKey, hint);
+          return;
+        }
+        if (subCmd === 'ocr') {
+          await sendOcrGuide(ctx);
+          return;
+        }
+        if (subCmd === 'search') {
+          await sendSearchGuide(ctx);
+          return;
+        }
+        if (subCmd === 'privacy') {
+          const userId = ctx.from?.id;
+          if (!userId) return;
+          await this.sendPrivacyStatus(ctx, userId);
+          return;
+        }
       }
 
       // Interactive document selection controls: ds|...
