@@ -1570,11 +1570,22 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _run_ocr_for_message(update, doc, kind, mime_type, doc.file_name or "document.pdf", "ملف PDF" if kind == "document" else "الصورة")
 
 
+async def _register_commands(application: Application):
+    from telegram import BotCommand, MenuButtonCommands
+    await application.bot.set_my_commands([
+        BotCommand("start", "تشغيل البوت وعرض المساعدة"),
+        BotCommand("translated", "تبديل أولوية النسخ المترجمة في البحث"),
+        BotCommand("privacy", "عرض أو تبديل وضع الخصوصية والوسيط"),
+        BotCommand("help", "عرض دليل الاستخدام"),
+    ])
+    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+
+
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("يرجى تعيين BOT_TOKEN أو TELEGRAM_BOT_TOKEN في ملف .env أو متغيرات البيئة.")
     threading.Thread(target=run_web, daemon=True).start()
-    application = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).post_init(_register_commands).build()
     application.add_handler(CommandHandler(["start", "help"], start))
     application.add_handler(CommandHandler("translated", toggle_translated_cmd))
     application.add_handler(CommandHandler("privacy", privacy_cmd))
@@ -1583,7 +1594,7 @@ def main():
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(CallbackQueryHandler(button_callback))
     print("البوت الشامل يعمل الآن...")
-    application.run_polling()
+    application.run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":

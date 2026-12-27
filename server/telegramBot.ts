@@ -52,6 +52,22 @@ const MAX_USER_PREFS = 5000;
 const BTN_START_SELECT = 'تحديد نصوص لتحويلها';
 const BTN_APPROVE_CONVERT = 'موافقة وتحويل';
 
+const BOT_COMMANDS = [
+  { command: 'start', description: 'تشغيل البوت وعرض أزرار التحكم الرئيسية' },
+  { command: 'select', description: 'تحديد نصوص من المحادثة وتحويلها إلى Word / PDF' },
+  { command: 'pdf', description: 'تحديد نصوص وتحويلها إلى ملف PDF' },
+  { command: 'word', description: 'تحديد نصوص وتحويلها إلى ملف Word' },
+  { command: 'doc', description: 'فتح قائمة النصوص المحددة وتحويلها' },
+  { command: 'translated', description: 'تبديل أولوية النسخ المترجمة في البحث' },
+  { command: 'privacy', description: 'عرض أو تبديل وضع الخصوصية والوسيط' },
+  { command: 'help', description: 'عرض دليل الاستخدام والأزرار' },
+];
+
+const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+function normalizeButtonText(raw: string): string {
+  return raw.replace(BIDI_MARKS_RE, '').replace(/\s+/g, ' ').trim();
+}
+
 class TelegramBotManager {
   private bot: Bot | null = null;
   private mode: 'polling' | 'webhook' | 'disabled' = 'disabled';
@@ -182,6 +198,7 @@ class TelegramBotManager {
       const me = await bot.api.getMe();
       if (me.username) this.username = me.username;
       this.bot = bot;
+      await this.syncBotCommands(bot);
     } catch (err) {
       this.running = false;
       this.mode = 'disabled';
@@ -204,6 +221,7 @@ class TelegramBotManager {
         await bot.api.setWebhook(`${baseUrl}/api/telegram/webhook`, {
           secret_token: this.webhookSecret,
           drop_pending_updates: false,
+          allowed_updates: ['message', 'callback_query'],
         });
         this.mode = 'webhook';
         this.webhookActive = true;
@@ -225,6 +243,7 @@ class TelegramBotManager {
       this.lastError = null;
       bot
         .start({
+          allowed_updates: ['message', 'callback_query'],
           onStart: () => {
             console.log(`[telegram-bot] polling started for @${this.username}`);
           },
@@ -247,6 +266,21 @@ class TelegramBotManager {
       await this.bot.stop().catch(() => undefined);
     }
     this.running = false;
+  }
+
+  private async syncBotCommands(bot: Bot): Promise<void> {
+    try {
+      await bot.api.setMyCommands(BOT_COMMANDS);
+      await bot.api.setChatMenuButton({
+        menu_button: { type: 'commands' },
+      });
+      console.log(`[telegram-bot] registered ${BOT_COMMANDS.length} commands and menu button for @${this.username}`);
+    } catch (err) {
+      console.warn(
+        '[telegram-bot] failed to register bot commands:',
+        redactSecretsInText(err instanceof Error ? err.message : 'unknown')
+      );
+    }
   }
 
   private buildOpenUrlButton(kb: InlineKeyboard, label: string, url: string, isPrivate: boolean): void {
@@ -387,8 +421,10 @@ class TelegramBotManager {
     }
 
     if (parentBack) {
-      kb.text('العودة إلى نتائج البحث', `pl|${parentBack.playlistId}|${parentBack.page}`);
+      kb.text('العودة إلى نتائج البحث', `pl|${parentBack.playlistId}|${parentBack.page}`).row();
     }
+
+    kb.text('تحديد نصوص وتحويلها (Word / PDF)', 'ds|new');
 
     const warningLine = playlist.warning ? `\n\n<i>ملاحظة: ${escapeHtml(playlist.warning)}</i>` : '';
     let text: string;
@@ -686,7 +722,8 @@ class TelegramBotManager {
           ctx,
           status.chat.id,
           status.message_id,
-          'لم يتم العثور على أي نص واضح داخل هذا الملف.'
+          'لم يتم العثور على أي نص واضح داخل هذا الملف.',
+          new InlineKeyboard().text('تحديد نصوص يدوياً (Word / PDF)', 'ds|new')
         );
         return;
       }
@@ -774,7 +811,8 @@ class TelegramBotManager {
         err instanceof OcrError
           ? err.message
           : 'تعذر استخراج النص من هذا الملف حالياً. يرجى المحاولة مرة أخرى.';
-      await this.safeEditHtml(ctx, status.chat.id, status.message_id, escapeHtml(msg));
+      const fallbackKb = new InlineKeyboard().text('تحديد نصوص يدوياً (Word / PDF)', 'ds|new');
+      await this.safeEditHtml(ctx, status.chat.id, status.message_id, escapeHtml(msg), fallbackKb);
     }
   }
 
@@ -957,7 +995,7 @@ class TelegramBotManager {
     bot.command(['start', 'help'], async (ctx) => {
       const isPrivate = ctx.chat.type === 'private';
       const inlineKb = new InlineKeyboard()
-        .text('تحديد نصوص لتحويلها (Word / PDF)', 'ds|start')
+        .text('تحديد نصوص لتحويلها (Word / PDF)', 'ds|new')
         .row()
         .text('تبديل أولوية المترجم', 'cmd|tr');
       await ctx.reply(welcomeText, {
@@ -972,8 +1010,14 @@ class TelegramBotManager {
     });
 
     bot.command(['select', 'doc', 'word', 'pdf'], async (ctx) => {
+      const isPrivate = ctx.chat.type === 'private';
       const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
       docSessions.startSelection(userKey);
+      if (isPrivate) {
+        await ctx.reply('تم تفعيل أزرار التحكم أسفل المحادثة.', {
+          reply_markup: this.buildPersistentKeyboard(),
+        });
+      }
       await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
     });
 
@@ -1031,16 +1075,17 @@ class TelegramBotManager {
       const rawText = ctx.message.text.trim();
       if (!rawText) return;
 
+      const normalizedText = normalizeButtonText(rawText);
       const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
 
-      // Persistent reply-keyboard buttons
-      if (rawText === BTN_START_SELECT) {
+      // Persistent reply-keyboard buttons (normalized to strip invisible BiDi markers)
+      if (normalizedText === BTN_START_SELECT) {
         docSessions.startSelection(userKey);
         await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
         return;
       }
 
-      if (rawText === BTN_APPROVE_CONVERT) {
+      if (normalizedText === BTN_APPROVE_CONVERT) {
         const selected = docSessions.getSelectedEntries(userKey);
         if (selected.length === 0) {
           docSessions.startSelection(userKey);
@@ -1227,6 +1272,11 @@ class TelegramBotManager {
       // Interactive document selection controls: ds|...
       if (action === 'ds') {
         const sub = parts[1];
+        if (sub === 'new') {
+          docSessions.startSelection(userKey);
+          await this.sendFreshSelectionMessage(ctx, msg.chat.id, userKey);
+          return;
+        }
         if (sub === 'start') {
           docSessions.startSelection(userKey);
           const payload = this.buildDocSelectionPayload(userKey, 0);
