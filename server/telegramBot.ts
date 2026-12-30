@@ -17,6 +17,7 @@ import {
   renderChatFileBuffer,
 } from './aiChat.ts';
 import type { ChatFileFormat } from './aiChat.ts';
+import { extractPageContent } from './pageExtractor.ts';
 import {
   MAX_CONCURRENT_DOWNLOADS,
   MAX_PLAYLIST_ITEMS,
@@ -53,6 +54,7 @@ import {
 import type { BotRuntimeStatus, Quality, VideoItem } from './types.ts';
 
 const TELEGRAM_PAGE_SIZE = 8;
+const VIDEO_CARDS_PER_BATCH = 5;
 const DOC_LIST_PAGE_SIZE = 8;
 const DEFAULT_BOT_USERNAME = 'Downloadanwer_bot';
 const MAX_USER_PREFS = 5000;
@@ -64,20 +66,22 @@ const BTN_MAIN_MENU = '🏠 القائمة الرئيسية';
 const BTN_OCR_HELP = '🖼️ استخراج نص صورة/PDF';
 const BTN_DIRECT_CHAT = '💬 محادثة مباشرة';
 const BTN_DIRECT_CHAT_LEGACY = 'محادثة مباشرة';
+const BTN_EXTRACT_LINK = '🌐 استخراج محتوى رابط';
+const BTN_EXTRACT_LINK_LEGACY = 'استخراج محتوى رابط';
 
 const BOT_SHORT_DESCRIPTION =
-  'بحث وتحميل فيديو، محادثة مباشرة ذكية تنشئ ملفات، استخراج نص صور/PDF، وتحويل إلى Word وPDF.';
+  'فيديوهات داخل البوت، استخراج محتوى أي رابط، محادثة مباشرة تنشئ ملفات، وتحويل إلى Word وPDF.';
 const BOT_DESCRIPTION =
   'مرحباً بك في أنور ميديا — المتصفح ومحمل الفيديو الشامل.\n\n' +
-  '• محادثة مباشرة ذكية تجيب عن أي سؤال وتنشئ أي ملف (Word / PDF / TXT وغيرها)\n' +
-  '• البحث الذكي في جميع المواقع مع أولوية النسخ المترجمة\n' +
-  '• فتح أي رابط موقع واستخراج فيديوهاته للمشاهدة أو التحميل\n' +
-  '• استخراج النص الكامل من الصور وملفات PDF\n' +
-  '• تحديد النصوص من المحادثة وتحويلها إلى Word أو PDF\n\n' +
+  '• عرض فيديوهات أي رابط كبطاقات مصوّرة مع التشغيل والتحميل داخل البوت\n' +
+  '• استخراج محتوى أي رابط (نصوص + روابط + فيديو) مع نسخ/تحويل لملف/مشاركة\n' +
+  '• محادثة مباشرة ذكية تجيب عن أي سؤال وتنشئ أي ملف\n' +
+  '• استخراج النص الكامل من الصور وملفات PDF وتحويل النصوص إلى Word / PDF\n\n' +
   'اضغط Start أو زر القائمة (Menu) بالأسفل لعرض كل الأوامر.';
 
 const BOT_COMMANDS = [
   { command: 'menu', description: '🏠 القائمة الرئيسية وأزرار التحكم' },
+  { command: 'extract', description: '🌐 استخراج كل محتوى أي رابط (نسخ/ملف/مشاركة)' },
   { command: 'chat', description: '💬 محادثة مباشرة مع البوت وإنشاء ملفات' },
   { command: 'search', description: '🔎 بحث عن فيديو أو فتح رابط موقع' },
   { command: 'select', description: '📝 تحديد نصوص من المحادثة' },
@@ -107,6 +111,8 @@ class TelegramBotManager {
   private readonly userPreferTranslated = new Map<number, boolean>();
   private readonly userPrivacyMode = new Map<number, boolean>();
   private readonly menuButtonSyncedChats = new Set<number>();
+  private readonly extractWaitingUsers = new Set<string>();
+  private readonly extractedUrlBySnippet = new Map<string, { url: string; title: string; playlistId?: string }>();
 
   private getPreferTranslated(userId?: number): boolean {
     if (!userId) return true;
@@ -384,12 +390,17 @@ class TelegramBotManager {
     const backSuffix = playlistCtx ? `|${playlistCtx.playlistId}|${playlistCtx.page}` : '';
 
     if (item.isVideo) {
-      this.buildOpenUrlButton(kb, 'مشاهدة (بث مباشر)', watchUrl, isPrivate);
-      kb.text('تحميل', `dlm|${item.id}${backSuffix}`);
+      kb.text('▶️ تشغيل داخل البوت', `dplay|${item.id}`).row();
+      this.buildOpenUrlButton(kb, '🌐 مشغل مباشر', watchUrl, isPrivate);
+      kb.text('⬇️ تحميل', `dlm|${item.id}${backSuffix}`);
       if (siteItem && siteItem.id !== item.id) {
         const siteWatch = this.buildWatchUrl(`/watch?id=${encodeURIComponent(siteItem.id)}`, siteItem.url, privacyEnabled);
         kb.row();
         this.buildOpenUrlButton(kb, 'فتح وتصفح الموقع بالكامل', siteWatch, isPrivate);
+      }
+      if (item.url.startsWith('https://') || item.url.startsWith('http://')) {
+        const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(item.url)}&text=${encodeURIComponent(item.title.slice(0, 120))}`;
+        kb.row().url('📤 مشاركة الفيديو', shareUrl);
       }
     } else {
       this.buildOpenUrlButton(kb, 'فتح وتصفح الموقع بالكامل', watchUrl, isPrivate);
@@ -491,6 +502,10 @@ class TelegramBotManager {
       kb.row();
     }
 
+    if (items.some((it) => it.isVideo)) {
+      kb.text('🎬 عرض الفيديوهات كبطاقات مصوّرة', `vcards|${playlist.id}|${safePage}`).row();
+    }
+
     if (parentBack) {
       kb.text('العودة إلى نتائج البحث', `pl|${parentBack.playlistId}|${parentBack.page}`).row();
     }
@@ -578,6 +593,11 @@ class TelegramBotManager {
         const payload = this.buildPlaylistPayload(result.playlist.id, 0, isPrivate, parentBack);
         if (payload) {
           await this.safeEditHtml(ctx, chatId, messageId, payload.text, payload.keyboard);
+          const cachedPl = mediaCache.getPlaylist(result.playlist.id);
+          const videoItems = cachedPl ? mediaCache.getPlaylistItems(cachedPl).filter((it) => it.isVideo) : [];
+          if (videoItems.length > 0) {
+            await this.sendVideoCardsBatch(ctx, chatId, videoItems, isPrivate, 0, result.playlist.id);
+          }
           return;
         }
       }
@@ -586,6 +606,13 @@ class TelegramBotManager {
         const cached = mediaCache.getVideo(result.item.id);
         const siteItem = result.siteItem ? mediaCache.getVideo(result.siteItem.id) : null;
         if (cached) {
+          if (cached.isVideo && cached.thumbnail && cached.thumbnail.startsWith('https://')) {
+            const sentCard = await this.sendSingleVideoCard(ctx, chatId, cached, isPrivate, siteItem, parentBack);
+            if (sentCard) {
+              await ctx.api.deleteMessage(chatId, messageId).catch(() => undefined);
+              return;
+            }
+          }
           const payload = this.buildVideoOptionsPayload(
             cached,
             isPrivate,
@@ -887,14 +914,259 @@ class TelegramBotManager {
     }
   }
 
+  private buildVideoCardKeyboard(
+    item: VideoItem,
+    isPrivate: boolean,
+    privacyEnabled = true,
+    siteItem?: VideoItem | null,
+    parentBack?: { playlistId: string; page: number }
+  ): InlineKeyboard {
+    const watchUrl = this.buildWatchUrl(`/watch?id=${encodeURIComponent(item.id)}`, item.streamUrl || item.url, privacyEnabled);
+    const kb = new InlineKeyboard()
+      .text('▶️ تشغيل داخل البوت', `dplay|${item.id}`)
+      .row()
+      .text('⬇️ متوسط (480p)', `dl|m|${item.id}`)
+      .text('⬇️ عالي (1080p)', `dl|h|${item.id}`);
+    kb.row();
+    this.buildOpenUrlButton(kb, '🌐 مشغل مباشر', watchUrl, isPrivate);
+    if (item.url.startsWith('https://') || item.url.startsWith('http://')) {
+      const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(item.url)}&text=${encodeURIComponent(item.title.slice(0, 120))}`;
+      kb.url('📤 مشاركة', shareUrl);
+    }
+    if (siteItem && siteItem.id !== item.id) {
+      const siteWatch = this.buildWatchUrl(`/watch?id=${encodeURIComponent(siteItem.id)}`, siteItem.url, privacyEnabled);
+      kb.row();
+      this.buildOpenUrlButton(kb, 'فتح الموقع بالكامل', siteWatch, isPrivate);
+    }
+    if (parentBack) {
+      kb.row().text('العودة إلى القائمة', `pl|${parentBack.playlistId}|${parentBack.page}`);
+    }
+    return kb;
+  }
+
+  private async sendSingleVideoCard(
+    ctx: Context,
+    chatId: number,
+    item: VideoItem,
+    isPrivate: boolean,
+    siteItem?: VideoItem | null,
+    parentBack?: { playlistId: string; page: number }
+  ): Promise<boolean> {
+    const dur = formatDuration(item.durationSec);
+    const metaParts: string[] = [];
+    if (item.translated) metaParts.push('مترجم');
+    metaParts.push(item.publisher || item.host);
+    if (dur) metaParts.push(dur);
+    const caption =
+      `🎬 <b>${escapeHtml(item.title.slice(0, 180))}</b>\n` +
+      `<code>${escapeHtml(metaParts.join(' · '))}</code>\n` +
+      `اختر <b>تشغيل داخل البوت</b> أو التحميل (متوسط / عالي):`;
+    const kb = this.buildVideoCardKeyboard(
+      item,
+      isPrivate,
+      this.getPrivacyMode(ctx.from?.id),
+      siteItem,
+      parentBack
+    );
+    if (item.thumbnail && item.thumbnail.startsWith('https://')) {
+      try {
+        await ctx.api.sendPhoto(chatId, item.thumbnail, {
+          caption,
+          parse_mode: 'HTML',
+          reply_markup: kb,
+        });
+        return true;
+      } catch {
+        // Fallback below if Telegram cannot fetch thumbnail URL directly
+      }
+    }
+    try {
+      await ctx.api.sendMessage(chatId, caption, {
+        parse_mode: 'HTML',
+        reply_markup: kb,
+        link_preview_options: { is_disabled: false },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async sendVideoCardsBatch(
+    ctx: Context,
+    chatId: number,
+    items: VideoItem[],
+    isPrivate: boolean,
+    offset: number,
+    playlistId?: string
+  ): Promise<void> {
+    const slice = items.slice(offset, offset + VIDEO_CARDS_PER_BATCH);
+    for (const item of slice) {
+      await this.sendSingleVideoCard(ctx, chatId, item, isPrivate);
+    }
+    if (playlistId && offset + VIDEO_CARDS_PER_BATCH < items.length) {
+      const remaining = items.length - (offset + VIDEO_CARDS_PER_BATCH);
+      const nextOffset = offset + VIDEO_CARDS_PER_BATCH;
+      const kb = new InlineKeyboard().text(
+        `🎬 عرض المزيد من بطاقات الفيديو (${remaining} متبقية)`,
+        `vcards|${playlistId}|${nextOffset}|raw`
+      );
+      await ctx.api
+        .sendMessage(chatId, `تم عرض ${slice.length} فيديو كبطاقات مصوّرة.`, { reply_markup: kb })
+        .catch(() => undefined);
+    }
+  }
+
+  private buildExtractActionKeyboard(
+    snippetId: string,
+    pageUrl: string,
+    title: string,
+    playlistId?: string
+  ): InlineKeyboard {
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(pageUrl)}&text=${encodeURIComponent(title.slice(0, 140))}`;
+    const kb = new InlineKeyboard()
+      .text('📋 نسخ النص', `ext|copy|${snippetId}`)
+      .url('📤 مشاركة', shareUrl)
+      .row()
+      .text('📄 تحويل PDF', `ds|qpdf|${snippetId}`)
+      .text('📘 تحويل Word', `ds|qdocx|${snippetId}`)
+      .text('📝 تحويل TXT', `ext|txt|${snippetId}`)
+      .row()
+      .text('➕ إضافة لتحديد النصوص', `ds|add|${snippetId}`);
+    if (playlistId) {
+      kb.row().text('🎬 عرض الفيديوهات داخل البوت', `vcards|${playlistId}|0`);
+    }
+    kb.row().text('🏠 القائمة الرئيسية', 'cmd|menu');
+    return kb;
+  }
+
+  private async sendExtractLinkGuide(ctx: Context, chatId: number, userKey: string): Promise<void> {
+    aiChat.stop(userKey);
+    docSessions.stopSelection(userKey);
+    if (this.extractWaitingUsers.size > MAX_USER_PREFS) {
+      const oldest = this.extractWaitingUsers.values().next().value;
+      if (oldest !== undefined) this.extractWaitingUsers.delete(oldest);
+    }
+    this.extractWaitingUsers.add(userKey);
+    const kb = new InlineKeyboard()
+      .text('❌ إلغاء والعودة', 'ext|cancel')
+      .row()
+      .text('🏠 القائمة الرئيسية', 'cmd|menu');
+    await ctx.api.sendMessage(
+      chatId,
+      '<b>🌐 استخراج محتوى أي رابط</b>\n\n' +
+        'أرسل الآن أي رابط موقع أو مقال أو صفحة فيديو (مثال: <code>https://example.com/article</code> أو <code>example.com</code>).\n\n' +
+        'سأستخرج لك <b>كامل المحتوى</b> (العنوان، الوصف، النص المقروء، أبرز الروابط، والفيديوهات إن وُجدت)، ثم أظهر لك خيارات:\n' +
+        '• <b>📋 نسخ النص</b>\n' +
+        '• <b>📄 PDF / 📘 Word / 📝 TXT</b>\n' +
+        '• <b>📤 مشاركة</b>',
+      { parse_mode: 'HTML', reply_markup: kb }
+    );
+  }
+
+  private async handleLinkContentExtraction(
+    ctx: Context,
+    userKey: string,
+    rawUrl: string,
+    isPrivate: boolean
+  ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+    this.extractWaitingUsers.delete(userKey);
+
+    const status = await ctx.reply('جاري فتح الرابط واستخراج كل محتواه (نصوص + روابط + فيديوهات)...');
+
+    try {
+      const page = await extractPageContent(rawUrl);
+
+      let foundPlaylistId: string | undefined;
+      if (page.hasVideoHints) {
+        try {
+          const mediaRes = await extractUrl(page.finalUrl);
+          if (mediaRes.kind === 'playlist' && mediaRes.playlist) {
+            foundPlaylistId = mediaRes.playlist.id;
+          } else if (mediaRes.item) {
+            const cached = mediaCache.getVideo(mediaRes.item.id);
+            if (cached?.isVideo) {
+              await this.sendSingleVideoCard(ctx, chatId, cached, isPrivate);
+            }
+          }
+        } catch {
+          // Non-fatal: still return full extracted page text cleanly
+        }
+      }
+
+      const snippet = docSessions.rememberRecentText(
+        userKey,
+        page.formattedFullText,
+        page.title
+      );
+      if (this.extractedUrlBySnippet.size > MAX_USER_PREFS) {
+        const oldest = this.extractedUrlBySnippet.keys().next().value;
+        if (oldest !== undefined) this.extractedUrlBySnippet.delete(oldest);
+      }
+      this.extractedUrlBySnippet.set(snippet.id, {
+        url: page.finalUrl,
+        title: page.title,
+        playlistId: foundPlaylistId,
+      });
+
+      const actionKb = this.buildExtractActionKeyboard(
+        snippet.id,
+        page.finalUrl,
+        page.title,
+        foundPlaylistId
+      );
+
+      const header =
+        `<b>🌐 ${escapeHtml(page.title.slice(0, 180))}</b>\n` +
+        `<code>${escapeHtml(page.host)} · ${page.formattedFullText.length} حرفاً · ${page.links.length} رابط</code>\n\n`;
+
+      const chunks = splitTextForTelegram(page.formattedFullText);
+      const firstPreview = escapeHtml((chunks[0] || '').slice(0, 3400));
+      await this.safeEditHtml(
+        ctx,
+        status.chat.id,
+        status.message_id,
+        `${header}${firstPreview}`,
+        chunks.length <= 1 ? actionKb : undefined
+      );
+
+      if (chunks.length > 1) {
+        const maxChunks = Math.min(chunks.length, 6);
+        for (let i = 1; i < maxChunks; i += 1) {
+          const isLast = i === maxChunks - 1;
+          await ctx.reply(chunks[i], isLast ? { reply_markup: actionKb } : undefined);
+        }
+        if (chunks.length > maxChunks) {
+          await ctx.reply(
+            `تم عرض أول ${maxChunks} أجزاء من المحتوى. استخدم أزرار PDF / Word / TXT أعلاه للحصول على المحتوى الكامل في ملف واحد.`,
+            { reply_markup: actionKb }
+          );
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof UrlValidationError
+          ? err.message
+          : 'تعذر استخراج محتوى هذا الرابط حالياً. تأكد من صحة الرابط أو أنه لا يتطلب تسجيل دخول.';
+      const fallbackKb = new InlineKeyboard()
+        .text('🌐 تجربة رابط آخر', 'ext|start')
+        .row()
+        .text('🏠 القائمة الرئيسية', 'cmd|menu');
+      await this.safeEditHtml(ctx, status.chat.id, status.message_id, escapeHtml(msg), fallbackKb);
+    }
+  }
+
   private buildPersistentKeyboard(): Keyboard {
     return new Keyboard()
+      .text(BTN_EXTRACT_LINK)
+      .text(BTN_DIRECT_CHAT)
+      .row()
       .text(BTN_START_SELECT)
       .text(BTN_APPROVE_CONVERT)
       .row()
-      .text(BTN_DIRECT_CHAT)
       .text(BTN_OCR_HELP)
-      .row()
       .text(BTN_MAIN_MENU)
       .resized()
       .persistent();
@@ -902,7 +1174,8 @@ class TelegramBotManager {
 
   private buildMainMenuKeyboard(): InlineKeyboard {
     return new InlineKeyboard()
-      .text('💬 محادثة مباشرة مع البوت', 'chat|start')
+      .text('🌐 استخراج محتوى رابط', 'ext|start')
+      .text('💬 محادثة مباشرة', 'chat|start')
       .row()
       .text('📝 تحديد نصوص وتحويلها (Word / PDF)', 'ds|new')
       .row()
@@ -1323,6 +1596,20 @@ class TelegramBotManager {
       }
     });
 
+    bot.command('extract', async (ctx) => {
+      const isPrivate = ctx.chat.type === 'private';
+      if (isPrivate) {
+        await this.ensureChatMenuButton(bot, ctx.chat.id);
+      }
+      const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
+      const arg = (ctx.match || '').trim();
+      if (arg) {
+        await this.handleLinkContentExtraction(ctx, userKey, arg, isPrivate);
+      } else {
+        await this.sendExtractLinkGuide(ctx, ctx.chat.id, userKey);
+      }
+    });
+
     bot.command('ocr', async (ctx) => {
       await sendOcrGuide(ctx);
     });
@@ -1431,9 +1718,18 @@ class TelegramBotManager {
       }
 
       if (
+        normalizedText === normalizeButtonText(BTN_EXTRACT_LINK) ||
+        normalizedText === BTN_EXTRACT_LINK_LEGACY
+      ) {
+        await this.sendExtractLinkGuide(ctx, ctx.chat.id, userKey);
+        return;
+      }
+
+      if (
         normalizedText === normalizeButtonText(BTN_DIRECT_CHAT) ||
         normalizedText === BTN_DIRECT_CHAT_LEGACY
       ) {
+        this.extractWaitingUsers.delete(userKey);
         await this.sendDirectChatIntro(ctx, ctx.chat.id, userKey);
         return;
       }
@@ -1483,6 +1779,23 @@ class TelegramBotManager {
           parse_mode: 'HTML',
           reply_markup: fmtPayload.keyboard,
         });
+        return;
+      }
+
+      // Link content extraction mode: accept any URL/domain sent after pressing «استخراج محتوى رابط»
+      if (this.extractWaitingUsers.has(userKey)) {
+        const parsedExtract = parseSmartInput(rawText);
+        if (parsedExtract.kind === 'url') {
+          await this.handleLinkContentExtraction(ctx, userKey, parsedExtract.url, ctx.chat.type === 'private');
+          return;
+        }
+        await ctx.reply(
+          'أرسل رابطاً صحيحاً (مثل <code>https://example.com</code> أو <code>example.com</code>)، أو اضغط زر القائمة الرئيسية للإلغاء.',
+          {
+            parse_mode: 'HTML',
+            reply_markup: new InlineKeyboard().text('❌ إلغاء والعودة', 'ext|cancel'),
+          }
+        );
         return;
       }
 
@@ -1642,6 +1955,130 @@ class TelegramBotManager {
       await ctx.answerCallbackQuery();
 
       const userKey = docSessions.makeUserKey(msg.chat.id, ctx.from?.id);
+
+      // Link content extraction actions: ext|...
+      if (action === 'ext') {
+        const sub = parts[1];
+        if (sub === 'start') {
+          await this.sendExtractLinkGuide(ctx, msg.chat.id, userKey);
+          return;
+        }
+        if (sub === 'cancel') {
+          this.extractWaitingUsers.delete(userKey);
+          await ctx.reply('تم إلغاء وضع استخراج المحتوى والعودة للوضع العادي.', {
+            reply_markup: this.buildMainMenuKeyboard(),
+          });
+          return;
+        }
+        if (sub === 'copy' && parts[2]) {
+          const snippet = docSessions.getRecentById(userKey, parts[2]);
+          if (!snippet) {
+            await ctx.reply('انتهت صلاحية هذا النص. أعد إرسال الرابط لاستخراجه من جديد.');
+            return;
+          }
+          const chunks = splitTextForTelegram(snippet.text);
+          for (let i = 0; i < Math.min(chunks.length, 6); i += 1) {
+            await ctx.reply(chunks[i]);
+          }
+          return;
+        }
+        if (sub === 'txt' && parts[2]) {
+          const snippet = docSessions.getRecentById(userKey, parts[2]);
+          if (!snippet) {
+            await ctx.reply('انتهت صلاحية هذا النص. أعد إرسال الرابط لاستخراجه من جديد.');
+            return;
+          }
+          const { buffer, filename } = await renderChatFileBuffer('txt', snippet.label, [
+            { label: snippet.label, text: snippet.text },
+          ]);
+          await ctx.api.sendDocument(msg.chat.id, new InputFile(buffer, filename), {
+            caption: `تم تحويل المحتوى إلى ملف TXT (${snippet.text.length} حرفاً).`,
+          });
+          return;
+        }
+      }
+
+      // Send playlist videos as real thumbnail cards: vcards|<playlistId>|<pageOrOffset>[|raw]
+      if (action === 'vcards') {
+        const playlistId = parts[1];
+        const rawIdx = Number.parseInt(parts[2] ?? '0', 10) || 0;
+        const isRawOffset = parts[3] === 'raw';
+        if (!isValidId(playlistId)) return;
+        const playlist = mediaCache.getPlaylist(playlistId);
+        if (!playlist) {
+          await ctx.reply('انتهت صلاحية القائمة، أعد إرسال الرابط أو البحث.');
+          return;
+        }
+        const videoItems = mediaCache.getPlaylistItems(playlist).filter((it) => it.isVideo);
+        if (videoItems.length === 0) {
+          await ctx.reply('لا توجد فيديوهات قابلة للعرض كبطاقات داخل هذه القائمة.');
+          return;
+        }
+        const offset = isRawOffset ? rawIdx : rawIdx * TELEGRAM_PAGE_SIZE;
+        await this.sendVideoCardsBatch(ctx, msg.chat.id, videoItems, isPrivate, offset, playlistId);
+        return;
+      }
+
+      // Play video directly inside Telegram chat as a streaming video: dplay|<itemId>
+      if (action === 'dplay') {
+        const itemId = parts[1];
+        if (!isValidId(itemId)) return;
+        const item = mediaCache.getVideo(itemId);
+        if (!item) {
+          await ctx.reply('انتهت صلاحية الجلسة، يرجى إعادة إرسال الرابط.');
+          return;
+        }
+        const statusMsg = await ctx.reply(
+          `⏳ جاري تجهيز الفيديو للتشغيل داخل البوت...\n<code>${escapeHtml(item.title.slice(0, 100))}</code>`,
+          { parse_mode: 'HTML' }
+        );
+        let downloaded: Awaited<ReturnType<typeof downloadItemFile>> | null = null;
+        try {
+          downloaded = await downloadItemFile(item, 'medium', { forTelegram: true });
+          const sizeMb = downloaded.fileSizeBytes / (1024 * 1024);
+          if (sizeMb > TELEGRAM_MAX_UPLOAD_MB) {
+            const kb = new InlineKeyboard();
+            const watchUrl = this.buildWatchUrl(
+              `/watch?id=${encodeURIComponent(item.id)}`,
+              item.streamUrl || item.url,
+              this.getPrivacyMode(ctx.from?.id)
+            );
+            this.buildOpenUrlButton(kb, '▶️ تشغيل في المشغل المباشر', watchUrl, isPrivate);
+            await this.safeEditHtml(
+              ctx,
+              statusMsg.chat.id,
+              statusMsg.message_id,
+              `حجم الفيديو (<b>${sizeMb.toFixed(1)} MB</b>) أكبر من حد التشغيل المضمّن في تيليجرام (50 MB). افتحه عبر المشغل المباشر:`,
+              kb
+            );
+            return;
+          }
+          await ctx.api.sendVideo(msg.chat.id, new InputFile(downloaded.filePath, downloaded.filename), {
+            caption: `▶️ <b>${escapeHtml(item.title.slice(0, 180))}</b>`,
+            parse_mode: 'HTML',
+            supports_streaming: true,
+          });
+          await ctx.api.deleteMessage(statusMsg.chat.id, statusMsg.message_id).catch(() => undefined);
+        } catch {
+          const kb = new InlineKeyboard();
+          const watchUrl = this.buildWatchUrl(
+            `/watch?id=${encodeURIComponent(item.id)}`,
+            item.streamUrl || item.url,
+            this.getPrivacyMode(ctx.from?.id)
+          );
+          this.buildOpenUrlButton(kb, '🌐 تشغيل في المشغل المباشر', watchUrl, isPrivate);
+          await this.safeEditHtml(
+            ctx,
+            statusMsg.chat.id,
+            statusMsg.message_id,
+            'تعذر تجهيز ملف الفيديو للرفع المباشر. يمكنك تشغيله عبر المشغل المباشر:',
+            kb
+          );
+        } finally {
+          await downloaded?.cleanup().catch(() => undefined);
+        }
+        return;
+      }
 
       // Direct AI chat controls: chat|...
       if (action === 'chat') {
@@ -2026,13 +2463,22 @@ class TelegramBotManager {
           return;
         }
         const backSuffix = isValidId(parts[3]) && parts[4] !== undefined ? `|${parts[3]}|${parts[4]}` : '';
-
-        await this.safeEditHtml(
-          ctx,
-          msg.chat.id,
-          msg.message_id,
-          `جاري التحميل بالجودة <b>${qLabel}</b>…\n<code>${escapeHtml(item.title.slice(0, 100))}</code>`
-        );
+        const isPhotoMsg = Boolean(msg.photo?.length || msg.caption !== undefined);
+        let statusMsgId = msg.message_id;
+        if (isPhotoMsg) {
+          const sent = await ctx.reply(
+            `جاري التحميل بالجودة <b>${qLabel}</b>…\n<code>${escapeHtml(item.title.slice(0, 100))}</code>`,
+            { parse_mode: 'HTML' }
+          );
+          statusMsgId = sent.message_id;
+        } else {
+          await this.safeEditHtml(
+            ctx,
+            msg.chat.id,
+            statusMsgId,
+            `جاري التحميل بالجودة <b>${qLabel}</b>…\n<code>${escapeHtml(item.title.slice(0, 100))}</code>`
+          );
+        }
 
         let downloaded: Awaited<ReturnType<typeof downloadItemFile>> | null = null;
         try {
@@ -2063,7 +2509,7 @@ class TelegramBotManager {
             await this.safeEditHtml(
               ctx,
               msg.chat.id,
-              msg.message_id,
+              statusMsgId,
               `حجم الملف (<b>${sizeMb.toFixed(1)} MB</b>) يتجاوز حد الرفع للبوت في تيليجرام (50 MB).\n` +
                 `يمكنك تحميله مباشرة عبر المتصفح أو اختيار الجودة المتوسطة أو مشاهدته مباشرة.`,
               kb
@@ -2076,7 +2522,7 @@ class TelegramBotManager {
             parse_mode: 'HTML',
             supports_streaming: true,
           });
-          await ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch(() => undefined);
+          await ctx.api.deleteMessage(msg.chat.id, statusMsgId).catch(() => undefined);
         } catch (err) {
           const reason = err instanceof Error ? err.message : 'تعذر التحميل المباشر لهذا الرابط.';
           const kb = new InlineKeyboard();
@@ -2090,7 +2536,7 @@ class TelegramBotManager {
           await this.safeEditHtml(
             ctx,
             msg.chat.id,
-            msg.message_id,
+            statusMsgId,
             `تعذر التحميل بالجودة ${qLabel}.\n${escapeHtml(reason)}`,
             kb
           );

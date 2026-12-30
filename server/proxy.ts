@@ -211,6 +211,12 @@ export function redactSecretsInText(input: string): string {
   if (geminiKey && geminiKey.length >= 10) {
     out = out.split(geminiKey).join('***');
   }
+  const groqKeysRaw = process.env.GROQ_API_KEY?.trim();
+  if (groqKeysRaw) {
+    for (const k of groqKeysRaw.split(',').map((s) => s.trim()).filter((s) => s.length >= 10)) {
+      out = out.split(k).join('***');
+    }
+  }
   return out;
 }
 

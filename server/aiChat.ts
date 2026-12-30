@@ -10,6 +10,7 @@ import type { DocumentTextBlock } from './docGenerator.ts';
 import { redactSecretsInText } from './proxy.ts';
 
 export const AI_CHAT_MODEL = 'gemini-helium';
+export const GROQ_CHAT_MODEL = 'llama-3.3-70b-versatile';
 const CHAT_TTL_MS = 30 * 60 * 1000;
 const MAX_CHAT_SESSIONS = 1500;
 const MAX_HISTORY_TURNS = 16;
@@ -116,6 +117,18 @@ const AI_CHAT_SYSTEM_INSTRUCTION =
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
 
+function getGroqApiKeys(): string[] {
+  const raw = process.env.GROQ_API_KEY?.trim() || '';
+  if (!raw || raw.includes('MY_GROQ') || raw.includes('ضع_')) return [];
+  return raw
+    .replace(/^["']|["']$/g, '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 16);
+}
+
+let groqKeyCursor = 0;
+
 function getGeminiApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim() || '';
   if (!key || key.includes('MY_GEMINI') || key.includes('ضع_')) return null;
@@ -123,7 +136,7 @@ function getGeminiApiKey(): string | null {
 }
 
 export function isAiChatConfigured(): boolean {
-  return getGeminiApiKey() !== null;
+  return getGroqApiKeys().length > 0 || getGeminiApiKey() !== null;
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -170,6 +183,85 @@ function isTransientError(err: unknown): boolean {
   );
 }
 
+async function callGroqWithFailover(
+  fullPrompt: string
+): Promise<string> {
+  const keys = getGroqApiKeys();
+  if (keys.length === 0) {
+    throw new AiChatError('GROQ_API_KEY غير مضبوط.', 503);
+  }
+  const startIdx = groqKeyCursor % keys.length;
+  let lastErr: unknown;
+
+  for (let i = 0; i < keys.length; i += 1) {
+    const idx = (startIdx + i) % keys.length;
+    const apiKey = keys[idx];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35_000);
+    try {
+      const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: process.env.GROQ_MODEL?.trim() || GROQ_CHAT_MODEL,
+          messages: [
+            {
+              role: 'system',
+              content:
+                AI_CHAT_SYSTEM_INSTRUCTION +
+                '\n\nالمخطط المطلوب للرد بصيغة JSON فقط:\n' +
+                JSON.stringify(AI_CHAT_RESPONSE_SCHEMA),
+            },
+            { role: 'user', content: fullPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.4,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        const msg = redactSecretsInText(errBody.slice(0, 240));
+        lastErr = new AiChatError(
+          resp.status === 401 || resp.status === 403
+            ? 'مفتاح GROQ_API_KEY غير صالح أو منتهي الصلاحية.'
+            : resp.status === 429
+              ? 'تم تجاوز حد الطلبات لمفتاح GROQ_API_KEY حالياً.'
+              : `تعذر الحصول على رد من Groq (HTTP ${resp.status}).`,
+          resp.status
+        );
+        console.warn(`[ai-chat] Groq key #${idx + 1} failed (HTTP ${resp.status}): ${msg}`);
+        continue;
+      }
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = data.choices?.[0]?.message?.content?.trim() || '';
+      if (!text) {
+        lastErr = new AiChatError('لم يُعد Groq أي محتوى.', 502);
+        continue;
+      }
+      groqKeyCursor = (idx + 1) % keys.length;
+      return text;
+    } catch (err) {
+      lastErr = err;
+      console.warn(
+        `[ai-chat] Groq key #${idx + 1} error:`,
+        redactSecretsInText(err instanceof Error ? err.message : 'unknown')
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw lastErr instanceof AiChatError
+    ? lastErr
+    : new AiChatError('تعذر الاتصال بخدمة Groq حالياً.', 502);
+}
+
 function mapGeminiError(err: unknown): AiChatError {
   if (err instanceof AiChatError) return err;
   const status = getErrorStatus(err);
@@ -179,12 +271,12 @@ function mapGeminiError(err: unknown): AiChatError {
   if (status === 401 || status === 403 || upper.includes('PERMISSION_DENIED') || upper.includes('API_KEY_INVALID')) {
     if (upper.includes('BILLING') || upper.includes('FREE TIER') || upper.includes('PROJECT-UNAVAILABLE')) {
       return new AiChatError(
-        'الطبقة المجانية غير متاحة لمفتاح GEMINI_API_KEY حالياً. يرجى تفعيل الفوترة أو تحديث المفتاح في لوحة Settings > Secrets (أو في بيئة Render).',
+        'الطبقة المجانية غير متاحة لمفتاح GEMINI_API_KEY حالياً. يرجى تفعيل الفوترة أو إضافة GROQ_API_KEY في لوحة Render > Environment.',
         403
       );
     }
     return new AiChatError(
-      'مفتاح GEMINI_API_KEY غير صالح أو غير مصرح له. يرجى التحقق منه في لوحة Settings > Secrets (أو في بيئة Render).',
+      'مفتاح الردود غير صالح أو غير مصرح له. يرجى التحقق من GROQ_API_KEY أو GEMINI_API_KEY في إعدادات الخادم (Render > Environment).',
       403
     );
   }
@@ -333,12 +425,81 @@ class AiChatSessionManager {
     session.updatedAt = now;
   }
 
+  private parseModelJsonResponse(
+    userKey: string,
+    cleanUserMessage: string,
+    rawText: string
+  ): AiChatResponse {
+    let parsed: {
+      reply?: unknown;
+      action?: unknown;
+      copy_format?: unknown;
+      file?: {
+        title?: unknown;
+        format?: unknown;
+        filename?: unknown;
+        content?: unknown;
+      };
+    };
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      const reply = rawText;
+      this.appendTurn(userKey, cleanUserMessage, reply);
+      return { reply, action: 'reply' };
+    }
+
+    const reply =
+      typeof parsed.reply === 'string' && parsed.reply.trim()
+        ? parsed.reply.trim()
+        : 'تم تنفيذ طلبك.';
+    const rawAction = typeof parsed.action === 'string' ? parsed.action : 'reply';
+
+    if (rawAction === 'copy_bot_texts_to_file') {
+      const copyFormat = normalizeFormat(
+        typeof parsed.copy_format === 'string' ? parsed.copy_format : 'docx'
+      );
+      this.appendTurn(userKey, cleanUserMessage, reply);
+      return { reply, action: 'copy_bot_texts_to_file', copyFormat };
+    }
+
+    if (rawAction === 'create_file' && parsed.file && typeof parsed.file.content === 'string') {
+      const fmt = normalizeFormat(
+        typeof parsed.file.format === 'string' ? parsed.file.format : 'docx'
+      );
+      const title =
+        typeof parsed.file.title === 'string' && parsed.file.title.trim()
+          ? parsed.file.title.trim().slice(0, 120)
+          : 'ملف من المحادثة المباشرة';
+      const content = parsed.file.content.slice(0, MAX_DOC_EXPORT_CHARS);
+      const filename = buildSafeFileName(
+        fmt,
+        typeof parsed.file.filename === 'string' ? parsed.file.filename : undefined,
+        title
+      );
+      this.appendTurn(userKey, cleanUserMessage, reply);
+      return {
+        reply,
+        action: 'create_file',
+        file: { title, format: fmt, filename, content },
+      };
+    }
+
+    this.appendTurn(userKey, cleanUserMessage, reply);
+    return { reply, action: 'reply' };
+  }
+
   public async sendTurn(
     userKey: string,
     userMessage: string,
     capturedSnippets: Array<{ label: string; text: string }>
   ): Promise<AiChatResponse> {
-    const client = getGeminiClient();
+    if (!isAiChatConfigured()) {
+      throw new AiChatError(
+        'خدمة المحادثة المباشرة غير مفعّلة بعد لأن GROQ_API_KEY و GEMINI_API_KEY غير مضبوطين في إعدادات الخادم (Render > Environment).',
+        503
+      );
+    }
     const cleanUserMessage = userMessage.trim().slice(0, MAX_USER_PROMPT_CHARS);
     if (!cleanUserMessage) {
       throw new AiChatError('يرجى كتابة سؤالك أو طلبك أولاً.', 400);
@@ -372,96 +533,60 @@ class AiChatSessionManager {
       `[رسالة المستخدم الحالية]:\n${cleanUserMessage}` +
       snippetContext;
 
-    const maxAttempts = 2;
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    // 1. Try Groq first when GROQ_API_KEY is configured (with automatic multi-key rotation)
+    let groqError: unknown = null;
+    if (getGroqApiKeys().length > 0) {
       try {
-        const interaction = await client.interactions.create({
-          model: AI_CHAT_MODEL,
-          system_instruction: AI_CHAT_SYSTEM_INSTRUCTION,
-          input: fullPrompt,
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: AI_CHAT_RESPONSE_SCHEMA,
-          },
-        });
-
-        const rawText = (interaction.output_text ?? '').trim();
-        if (!rawText) {
-          throw new AiChatError('لم يُعد النموذج أي رد. حاول إعادة صياغة سؤالك.', 502);
-        }
-
-        let parsed: {
-          reply?: unknown;
-          action?: unknown;
-          copy_format?: unknown;
-          file?: {
-            title?: unknown;
-            format?: unknown;
-            filename?: unknown;
-            content?: unknown;
-          };
-        };
-        try {
-          parsed = JSON.parse(rawText);
-        } catch {
-          // Graceful fallback if the model returned plain text instead of JSON
-          const reply = rawText;
-          this.appendTurn(userKey, cleanUserMessage, reply);
-          return { reply, action: 'reply' };
-        }
-
-        const reply =
-          typeof parsed.reply === 'string' && parsed.reply.trim()
-            ? parsed.reply.trim()
-            : 'تم تنفيذ طلبك.';
-        const rawAction = typeof parsed.action === 'string' ? parsed.action : 'reply';
-
-        if (rawAction === 'copy_bot_texts_to_file') {
-          const copyFormat = normalizeFormat(
-            typeof parsed.copy_format === 'string' ? parsed.copy_format : 'docx'
-          );
-          this.appendTurn(userKey, cleanUserMessage, reply);
-          return { reply, action: 'copy_bot_texts_to_file', copyFormat };
-        }
-
-        if (rawAction === 'create_file' && parsed.file && typeof parsed.file.content === 'string') {
-          const fmt = normalizeFormat(
-            typeof parsed.file.format === 'string' ? parsed.file.format : 'docx'
-          );
-          const title =
-            typeof parsed.file.title === 'string' && parsed.file.title.trim()
-              ? parsed.file.title.trim().slice(0, 120)
-              : 'ملف من المحادثة المباشرة';
-          const content = parsed.file.content.slice(0, MAX_DOC_EXPORT_CHARS);
-          const filename = buildSafeFileName(
-            fmt,
-            typeof parsed.file.filename === 'string' ? parsed.file.filename : undefined,
-            title
-          );
-          this.appendTurn(userKey, cleanUserMessage, reply);
-          return {
-            reply,
-            action: 'create_file',
-            file: { title, format: fmt, filename, content },
-          };
-        }
-
-        this.appendTurn(userKey, cleanUserMessage, reply);
-        return { reply, action: 'reply' };
+        const rawText = await callGroqWithFailover(fullPrompt);
+        return this.parseModelJsonResponse(userKey, cleanUserMessage, rawText);
       } catch (err) {
-        lastError = err;
-        if (attempt < maxAttempts && isTransientError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
-          continue;
+        groqError = err;
+        if (!getGeminiApiKey()) {
+          throw err instanceof AiChatError ? err : mapGeminiError(err);
         }
-        throw mapGeminiError(err);
       }
     }
 
-    throw mapGeminiError(lastError);
+    // 2. Fallback to Gemini Interactions API when available
+    if (getGeminiApiKey()) {
+      const client = getGeminiClient();
+      const maxAttempts = 2;
+      let lastError: unknown = groqError;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          const interaction = await client.interactions.create({
+            model: AI_CHAT_MODEL,
+            system_instruction: AI_CHAT_SYSTEM_INSTRUCTION,
+            input: fullPrompt,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: AI_CHAT_RESPONSE_SCHEMA,
+            },
+          });
+
+          const rawText = (interaction.output_text ?? '').trim();
+          if (!rawText) {
+            throw new AiChatError('لم يُعد النموذج أي رد. حاول إعادة صياغة سؤالك.', 502);
+          }
+
+          return this.parseModelJsonResponse(userKey, cleanUserMessage, rawText);
+        } catch (err) {
+          lastError = err;
+          if (attempt < maxAttempts && isTransientError(err)) {
+            await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+            continue;
+          }
+          throw mapGeminiError(err);
+        }
+      }
+      throw mapGeminiError(lastError);
+    }
+
+    throw groqError instanceof AiChatError
+      ? groqError
+      : new AiChatError('تعذر الحصول على رد من المحادثة المباشرة حالياً.', 502);
   }
 }
 

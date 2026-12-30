@@ -74,6 +74,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MAX_OCR_BYTES = 18 * 1024 * 1024
 BASE_URL = (
     os.environ.get("BASE_URL")
@@ -1162,7 +1163,10 @@ async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_ba
 
 def _build_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 محادثة مباشرة مع البوت", callback_data="chat|start")],
+        [
+            InlineKeyboardButton("🌐 استخراج محتوى رابط", callback_data="ext|start"),
+            InlineKeyboardButton("💬 محادثة مباشرة", callback_data="chat|start"),
+        ],
         [InlineKeyboardButton("🔎 بحث عن فيديو / فتح موقع", callback_data="cmd|search")],
         [InlineKeyboardButton("🖼️ استخراج نص من صورة أو PDF", callback_data="cmd|ocr")],
         [
@@ -1170,6 +1174,76 @@ def _build_main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🛡️ الخصوصية والوسيط", callback_data="cmd|privacy"),
         ],
     ])
+
+
+def _get_groq_keys() -> list[str]:
+    raw = (GROQ_API_KEY or "").strip().strip('"').strip("'")
+    if not raw or "MY_GROQ" in raw:
+        return []
+    return [k.strip() for k in raw.split(",") if len(k.strip()) >= 16]
+
+
+def _extract_page_text_py(raw_url: str) -> dict:
+    from bs4 import BeautifulSoup
+    if not re.match(r"^https?://", raw_url, re.I):
+        raw_url = "https://" + raw_url
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("الرابط غير صالح.")
+    if is_private_host(parsed.hostname or ""):
+        raise ValueError("لا يُسمح بفتح عناوين الشبكة الداخلية.")
+    resp = requests.get(raw_url, timeout=18, headers={"User-Agent": USER_AGENT, "Accept-Language": "ar,en;q=0.9"})
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text[:2_000_000], "html.parser")
+    title = (soup.title.string.strip() if soup.title and soup.title.string else parsed.netloc)[:180]
+    for tag in soup(["script", "style", "noscript", "svg", "iframe"]):
+        tag.decompose()
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", soup.get_text("\n"))).strip()
+    full_text = f"العنوان: {title}\nالرابط: {resp.url}\n\n{text[:80000]}"
+    return {"title": title, "url": resp.url, "text": full_text}
+
+
+async def _send_extract_guide(message, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["direct_chat"] = False
+    context.user_data["extract_waiting"] = True
+    await message.reply_text(
+        "<b>🌐 استخراج محتوى أي رابط</b>\n\nأرسل الآن أي رابط موقع أو مقال وسأستخرج لك محتواه بالكامل مع خيارات النسخ أو التحويل لملف أو المشاركة.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data="ext|cancel")]]),
+    )
+
+
+async def extract_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg:
+        await _handle_link_extract_py(update, context, arg)
+    else:
+        await _send_extract_guide(update.message, context)
+
+
+async def _handle_link_extract_py(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_url: str):
+    context.user_data["extract_waiting"] = False
+    status = await update.message.reply_text("جاري استخراج محتوى الرابط...")
+    try:
+        info = await asyncio.to_thread(_extract_page_text_py, raw_url)
+    except Exception as err:
+        await status.edit_text(f"تعذر استخراج محتوى الرابط: {err}")
+        return
+    context.user_data["last_extracted"] = info
+    _remember_chat_snippet(context, info["title"], info["text"])
+    share_url = f"https://t.me/share/url?url={urllib.parse.quote(info['url'])}&text={urllib.parse.quote(info['title'][:120])}"
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📋 نسخ النص", callback_data="ext|copy"),
+            InlineKeyboardButton("📤 مشاركة", url=share_url),
+        ],
+        [
+            InlineKeyboardButton("📝 تحويل لملف TXT", callback_data="ext|txt"),
+            InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cmd|menu"),
+        ],
+    ])
+    preview = html.escape(info["text"][:3200])
+    await status.edit_text(f"<b>🌐 {html.escape(info['title'])}</b>\n\n{preview}", parse_mode="HTML", reply_markup=kb)
 
 
 def _build_chat_control_keyboard() -> InlineKeyboardMarkup:
@@ -1196,8 +1270,10 @@ def _remember_chat_snippet(context: ContextTypes.DEFAULT_TYPE, label: str, text:
 
 def _call_direct_chat_gemini(user_text: str, history: list, captured: list) -> dict:
     import json as _json
-    if not GEMINI_API_KEY or "MY_GEMINI" in GEMINI_API_KEY:
-        raise ValueError("خدمة المحادثة المباشرة غير مفعّلة لأن GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+    groq_keys = _get_groq_keys()
+    has_gemini = bool(GEMINI_API_KEY and "MY_GEMINI" not in GEMINI_API_KEY)
+    if not groq_keys and not has_gemini:
+        raise ValueError("خدمة المحادثة المباشرة غير مفعّلة لأن GROQ_API_KEY و GEMINI_API_KEY غير مضبوطين في متغيرات البيئة.")
     history_txt = "\n".join(
         f"{'المستخدم' if m['role'] == 'user' else 'المساعد'}: {m['text'][:1200]}"
         for m in history[-20:]
@@ -1230,14 +1306,42 @@ def _call_direct_chat_gemini(user_text: str, history: list, captured: list) -> d
         },
         "required": ["reply", "action"],
     }
+    sys_msg = (
+        "أنت المساعد المباشر داخل بوت أنور ميديا. أجب بدقة ووضوح على أي سؤال. "
+        "إذا طلب المستخدم إنشاء ملف فأعد action='create_file' مع كائن file كامل. "
+        "إذا طلب نسخ كل نصوص البوت أو المحادثة في ملف فأعد action='copy_bot_texts_to_file'. "
+        "لا تدّعِ القدرة على قراءة رسائل قديمة من بوت آخر دون إعادة توجيهها هنا."
+    )
+    for gkey in groq_keys:
+        try:
+            gresp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {gkey}"},
+                json={
+                    "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    "messages": [
+                        {"role": "system", "content": sys_msg + "\nJSON schema:\n" + _json.dumps(schema, ensure_ascii=False)},
+                        {"role": "user", "content": full_input},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.4,
+                },
+                timeout=35,
+            )
+            if gresp.ok:
+                raw = ((gresp.json().get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+                if raw:
+                    try:
+                        return _json.loads(raw)
+                    except Exception:
+                        return {"reply": raw, "action": "reply"}
+        except Exception:
+            continue
+    if not has_gemini:
+        raise RuntimeError("تعذر الحصول على رد من GROQ_API_KEY حالياً.")
     payload = {
         "model": "gemini-helium",
-        "system_instruction": (
-            "أنت المساعد المباشر داخل بوت أنور ميديا. أجب بدقة ووضوح على أي سؤال. "
-            "إذا طلب المستخدم إنشاء ملف فأعد action='create_file' مع كائن file كامل. "
-            "إذا طلب نسخ كل نصوص البوت أو المحادثة في ملف فأعد action='copy_bot_texts_to_file'. "
-            "لا تدّعِ القدرة على قراءة رسائل قديمة من بوت آخر دون إعادة توجيهها هنا."
-        ),
+        "system_instruction": sys_msg,
         "input": full_input,
         "store": False,
         "response_format": {
@@ -1421,6 +1525,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw_text:
         return
 
+    if context.user_data.get("extract_waiting"):
+        await _handle_link_extract_py(update, context, raw_text)
+        return
+
     if context.user_data.get("direct_chat"):
         await _handle_direct_chat_text(update, context, raw_text)
         return
@@ -1497,6 +1605,30 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = query.data.split("|")
     action = parts[0]
     is_private = update.effective_chat.type == "private"
+
+    if action == "ext":
+        import io as _io
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "start":
+            await _send_extract_guide(query.message, context)
+            return
+        if sub == "cancel":
+            context.user_data["extract_waiting"] = False
+            await query.message.reply_text("تم إلغاء وضع استخراج المحتوى.", reply_markup=_build_main_menu_keyboard())
+            return
+        info = context.user_data.get("last_extracted")
+        if not info:
+            await query.message.reply_text("أعد إرسال الرابط أولاً لاستخراج محتواه.")
+            return
+        if sub == "copy":
+            for chunk in _split_telegram_text(info["text"])[:6]:
+                await query.message.reply_text(chunk)
+            return
+        if sub == "txt":
+            buf = _io.BytesIO(info["text"].encode("utf-8"))
+            buf.name = "extracted_content.txt"
+            await query.message.reply_document(document=buf, caption="تم تحويل محتوى الرابط إلى ملف TXT.")
+            return
 
     if action == "chat":
         sub = parts[1] if len(parts) > 1 else ""
@@ -1864,6 +1996,7 @@ async def _register_commands(application: Application):
     )
     commands = [
         BotCommand("menu", "🏠 القائمة الرئيسية وأزرار التحكم"),
+        BotCommand("extract", "🌐 استخراج كل محتوى أي رابط (نسخ/ملف/مشاركة)"),
         BotCommand("chat", "💬 محادثة مباشرة مع البوت وإنشاء ملفات"),
         BotCommand("search", "🔎 بحث عن فيديو أو فتح رابط موقع"),
         BotCommand("ocr", "🖼️ استخراج نص كامل من صورة أو PDF"),
@@ -1912,6 +2045,7 @@ def main():
     threading.Thread(target=run_web, daemon=True).start()
     application = Application.builder().token(BOT_TOKEN).post_init(_register_commands).build()
     application.add_handler(CommandHandler(["start", "menu", "help"], start))
+    application.add_handler(CommandHandler("extract", extract_cmd))
     application.add_handler(CommandHandler("chat", chat_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
     application.add_handler(CommandHandler("ocr", ocr_cmd))

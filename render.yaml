@@ -38,6 +38,7 @@ services:
       # Auto-injected by Render (do NOT set manually):
       # - RENDER_EXTERNAL_URL      (used automatically for Webhook + /watch Mini App links)
       # Optional vars — leave UNSET unless needed:
+      # - GROQ_API_KEY             (optional Groq API key or comma-separated keys for direct chat failover)
       # - PUBLIC_BASE_URL          (only if you attach a custom HTTPS domain)
       # - OUTBOUND_PROXY_URL       (real proxy URL only, e.g. socks5h:// or http://)
       # - OUTBOUND_PROXIES_JSON    (JSON array of backup real proxies for failover)
