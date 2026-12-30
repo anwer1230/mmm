@@ -237,6 +237,44 @@ class DocSessionManager {
     if (!session) return [];
     return session.items.filter((it) => it.selected).slice(0, MAX_DOC_BLOCKS);
   }
+
+  public getRecentAll(userKey: string): TextSnippet[] {
+    return [...this.pruneRecent(userKey)];
+  }
+
+  /**
+   * Collect all unique texts currently captured in this user's bot session
+   * (recent messages, OCR extractions, and selection basket), ordered oldest-first.
+   */
+  public getAllCapturedBlocks(userKey: string): TextSnippet[] {
+    const seenIds = new Set<string>();
+    const seenTexts = new Set<string>();
+    const combined: TextSnippet[] = [];
+
+    const addIfUnique = (item: TextSnippet) => {
+      const trimmed = item.text.trim();
+      if (!trimmed) return;
+      if (seenIds.has(item.id)) return;
+      if (seenTexts.has(trimmed)) return;
+      seenIds.add(item.id);
+      seenTexts.add(trimmed);
+      combined.push(item);
+    };
+
+    const session = this.getSession(userKey);
+    if (session) {
+      for (const item of session.items) {
+        addIfUnique(item);
+      }
+    }
+    const recent = this.pruneRecent(userKey);
+    for (const item of [...recent].reverse()) {
+      addIfUnique(item);
+    }
+
+    combined.sort((a, b) => a.createdAt - b.createdAt);
+    return combined.slice(0, MAX_DOC_BLOCKS);
+  }
 }
 
 export const docSessions = new DocSessionManager();

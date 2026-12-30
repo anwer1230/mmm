@@ -11,6 +11,13 @@ import {
 import type { DocExportFormat, DocumentTextBlock } from './docGenerator.ts';
 import { docSessions } from './docSessions.ts';
 import {
+  AiChatError,
+  aiChat,
+  isAiChatConfigured,
+  renderChatFileBuffer,
+} from './aiChat.ts';
+import type { ChatFileFormat } from './aiChat.ts';
+import {
   MAX_CONCURRENT_DOWNLOADS,
   MAX_PLAYLIST_ITEMS,
   TELEGRAM_MAX_UPLOAD_MB,
@@ -55,11 +62,14 @@ const BTN_APPROVE_CONVERT = '✅ موافقة وتحويل';
 const BTN_APPROVE_CONVERT_LEGACY = 'موافقة وتحويل';
 const BTN_MAIN_MENU = '🏠 القائمة الرئيسية';
 const BTN_OCR_HELP = '🖼️ استخراج نص صورة/PDF';
+const BTN_DIRECT_CHAT = '💬 محادثة مباشرة';
+const BTN_DIRECT_CHAT_LEGACY = 'محادثة مباشرة';
 
 const BOT_SHORT_DESCRIPTION =
-  'بحث وتحميل فيديو من كل المواقع، استخراج النص من الصور وPDF، وتحديد النصوص وتحويلها إلى Word وPDF.';
+  'بحث وتحميل فيديو، محادثة مباشرة ذكية تنشئ ملفات، استخراج نص صور/PDF، وتحويل إلى Word وPDF.';
 const BOT_DESCRIPTION =
   'مرحباً بك في أنور ميديا — المتصفح ومحمل الفيديو الشامل.\n\n' +
+  '• محادثة مباشرة ذكية تجيب عن أي سؤال وتنشئ أي ملف (Word / PDF / TXT وغيرها)\n' +
   '• البحث الذكي في جميع المواقع مع أولوية النسخ المترجمة\n' +
   '• فتح أي رابط موقع واستخراج فيديوهاته للمشاهدة أو التحميل\n' +
   '• استخراج النص الكامل من الصور وملفات PDF\n' +
@@ -68,6 +78,7 @@ const BOT_DESCRIPTION =
 
 const BOT_COMMANDS = [
   { command: 'menu', description: '🏠 القائمة الرئيسية وأزرار التحكم' },
+  { command: 'chat', description: '💬 محادثة مباشرة مع البوت وإنشاء ملفات' },
   { command: 'search', description: '🔎 بحث عن فيديو أو فتح رابط موقع' },
   { command: 'select', description: '📝 تحديد نصوص من المحادثة' },
   { command: 'pdf', description: '📄 تحويل النصوص المحددة إلى PDF' },
@@ -881,14 +892,18 @@ class TelegramBotManager {
       .text(BTN_START_SELECT)
       .text(BTN_APPROVE_CONVERT)
       .row()
-      .text(BTN_MAIN_MENU)
+      .text(BTN_DIRECT_CHAT)
       .text(BTN_OCR_HELP)
+      .row()
+      .text(BTN_MAIN_MENU)
       .resized()
       .persistent();
   }
 
   private buildMainMenuKeyboard(): InlineKeyboard {
     return new InlineKeyboard()
+      .text('💬 محادثة مباشرة مع البوت', 'chat|start')
+      .row()
       .text('📝 تحديد نصوص وتحويلها (Word / PDF)', 'ds|new')
       .row()
       .text('📄 تحويل إلى PDF', 'cmd|pdf')
@@ -900,6 +915,150 @@ class TelegramBotManager {
       .row()
       .text('🌐 أولوية المترجم', 'cmd|tr')
       .text('🛡️ الخصوصية والوسيط', 'cmd|privacy');
+  }
+
+  private buildChatControlKeyboard(): InlineKeyboard {
+    return new InlineKeyboard()
+      .text('📥 تصدير كل النصوص ملف', 'chat|export')
+      .row()
+      .text('🗑️ مسح المحادثة', 'chat|clear')
+      .text('❌ إغلاق المحادثة', 'chat|stop')
+      .row()
+      .text('🏠 القائمة الرئيسية', 'cmd|menu');
+  }
+
+  private buildChatExportFormatKeyboard(): InlineKeyboard {
+    return new InlineKeyboard()
+      .text('📄 PDF (.pdf)', 'chat|exfmt|pdf')
+      .text('📘 Word (.docx)', 'chat|exfmt|docx')
+      .text('📝 TXT (.txt)', 'chat|exfmt|txt')
+      .row()
+      .text('← رجوع للمحادثة', 'chat|start');
+  }
+
+  private async sendDirectChatIntro(ctx: Context, chatId: number, userKey: string): Promise<void> {
+    docSessions.stopSelection(userKey);
+    aiChat.start(userKey);
+    const capturedCount = docSessions.getAllCapturedBlocks(userKey).length;
+    const statusLine = isAiChatConfigured()
+      ? 'المحادثة المباشرة <b>مفعّلة الآن</b> — اكتب أي سؤال أو طلب مباشرة هنا.'
+      : 'تنبيه: <i>مفتاح GEMINI_API_KEY غير مضبوط حالياً على الخادم. لا يزال بإمكانك استخدام زر «تصدير كل النصوص ملف» لتجميع نصوص الجلسة.</i>';
+    await ctx.api.sendMessage(
+      chatId,
+      `<b>💬 محادثة مباشرة مع البوت</b>\n\n` +
+        `${statusLine}\n\n` +
+        `• اسأل أي سؤال في أي مجال وسأجيبك فوراً.\n` +
+        `• اطلب إنشاء أي ملف (مثال: <i>«أنشئ لي ملف PDF عن خطة دراسة»</i> أو <i>«سوي ملف Word رسالة رسمية»</i> أو <i>«أنشئ ملف CSV/JSON/TXT/HTML»</i>).\n` +
+        `• اطلب: <i>«انسخ كل النصوص في البوت وسويها ملف PDF»</i> — وسيتم تجميع كل النصوص الملتقطة في هذه الجلسة (<b>${capturedCount}</b> نص حالياً) وتحويلها إلى ملف فوراً.\n` +
+        `• لنصوص من محادثة سابقة أو بوت آخر: أعد توجيهها (Forward) أو الصقها هنا وسأضمّها كلها في الملف.\n\n` +
+        `للعودة إلى البحث عن الفيديو في أي وقت اضغط <b>«إغلاق المحادثة»</b>.`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: this.buildChatControlKeyboard(),
+      }
+    );
+  }
+
+  private async exportAllCapturedTextsToFile(
+    ctx: Context,
+    chatId: number,
+    userKey: string,
+    format: ChatFileFormat
+  ): Promise<void> {
+    const captured = docSessions.getAllCapturedBlocks(userKey);
+    const blocks: DocumentTextBlock[] = captured.map((it) => ({
+      label: it.label,
+      text: it.text,
+    }));
+
+    if (blocks.length === 0) {
+      const history = aiChat.getHistory(userKey);
+      for (const turn of history) {
+        if (turn.text.trim()) {
+          blocks.push({
+            label: turn.role === 'user' ? 'رسالة المستخدم' : 'رد البوت',
+            text: turn.text.trim(),
+          });
+        }
+      }
+    }
+
+    if (blocks.length === 0) {
+      await ctx.api.sendMessage(
+        chatId,
+        'لا توجد نصوص ملتقطة داخل هذه الجلسة بعد.\n\n' +
+          'لا يسمح تيليجرام لأي بوت بقراءة رسائل قديمة أو من بوت آخر تلقائياً؛ لذا <b>أعد توجيه (Forward)</b> أو <b>الصق</b> النصوص التي تريد نسخها هنا الآن، ثم اضغط <b>«تصدير كل النصوص ملف»</b> وسيتم تحويلها كلها فوراً.',
+        {
+          parse_mode: 'HTML',
+          reply_markup: this.buildChatControlKeyboard(),
+        }
+      );
+      return;
+    }
+
+    const totalChars = blocks.reduce((sum, b) => sum + b.text.length, 0);
+    const { buffer, filename } = await renderChatFileBuffer(
+      format,
+      'كل نصوص المحادثة والبوت',
+      blocks
+    );
+    await ctx.api.sendDocument(chatId, new InputFile(buffer, filename), {
+      caption: `تم تجميع وتصدير كل النصوص (${blocks.length} نص · ${totalChars} حرفاً) بصيغة ${format.toUpperCase()}.`,
+      reply_markup: this.buildChatControlKeyboard(),
+    });
+  }
+
+  private async handleDirectChatMessage(
+    ctx: Context,
+    userKey: string,
+    rawText: string
+  ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+
+    docSessions.rememberRecentText(userKey, rawText);
+    await ctx.api.sendChatAction(chatId, 'typing').catch(() => undefined);
+
+    try {
+      const captured = docSessions.getAllCapturedBlocks(userKey).map((it) => ({
+        label: it.label,
+        text: it.text,
+      }));
+      const result = await aiChat.sendTurn(userKey, rawText, captured);
+
+      const chunks = splitTextForTelegram(result.reply);
+      const replyKb = this.buildChatControlKeyboard();
+      for (let i = 0; i < chunks.length && i < MAX_OCR_TELEGRAM_MESSAGES; i += 1) {
+        const isLast = i === Math.min(chunks.length, MAX_OCR_TELEGRAM_MESSAGES) - 1;
+        await ctx.reply(chunks[i], isLast ? { reply_markup: replyKb } : undefined);
+      }
+
+      if (result.action === 'copy_bot_texts_to_file') {
+        await this.exportAllCapturedTextsToFile(ctx, chatId, userKey, result.copyFormat || 'docx');
+        return;
+      }
+
+      if (result.action === 'create_file' && result.file) {
+        const { buffer, filename } = await renderChatFileBuffer(
+          result.file.format,
+          result.file.title,
+          [{ label: result.file.title, text: result.file.content }]
+        );
+        docSessions.rememberRecentText(userKey, result.file.content, result.file.title);
+        await ctx.api.sendDocument(chatId, new InputFile(buffer, filename), {
+          caption: `تم إنشاء الملف: ${result.file.title} (${result.file.format.toUpperCase()})`,
+          reply_markup: replyKb,
+        });
+      }
+    } catch (err) {
+      const message =
+        err instanceof AiChatError
+          ? err.message
+          : 'تعذر إكمال طلبك في المحادثة المباشرة حالياً. حاول مرة أخرى.';
+      await ctx.reply(message, {
+        reply_markup: this.buildChatControlKeyboard(),
+      });
+    }
   }
 
   private async sendPrivacyStatus(ctx: Context, userId: number): Promise<void> {
@@ -934,7 +1093,9 @@ class TelegramBotManager {
       .text('تحويل إلى Word', `ds|qdocx|${snippetId}`)
       .text('تحويل إلى PDF', `ds|qpdf|${snippetId}`)
       .row()
-      .text('إضافة إلى تحديد النصوص', `ds|add|${snippetId}`);
+      .text('إضافة إلى تحديد النصوص', `ds|add|${snippetId}`)
+      .row()
+      .text('💬 اسأل عن النص في محادثة مباشرة', 'chat|start');
   }
 
   private buildDocSelectionPayload(
@@ -1095,7 +1256,8 @@ class TelegramBotManager {
       '• <b>جودات التحميل:</b> متوسطة (480p) أو عالية (1080p) فقط.\n' +
       '• <b>استخراج النص من الصور وPDF:</b> أرسل أي صورة أو ملف PDF وسأستخرج لك كل محتواه النصي كاملاً كما هو داخل البوت.\n' +
       '• <b>تحديد النصوص وتحويلها إلى Word / PDF:</b> اضغط زر <b>«تحديد نصوص لتحويلها»</b> أو الأمر /select لاختيار أي نصوص من المحادثة وتحويلها مباشرة إلى ملف Word أو PDF.\n' +
-      '• <b>الأوامر:</b> /menu القائمة الرئيسية · /search بحث أو فتح موقع · /select تحديد وتحويل النصوص · /ocr استخراج نص · /translated أولوية المترجم · /privacy الخصوصية والوسيط.';
+      '• <b>💬 محادثة مباشرة:</b> اضغط زر <b>«محادثة مباشرة»</b> أو الأمر /chat للتحدث مع البوت وطلب إجابات أو إنشاء ملفات أو نسخ نصوص الجلسة إلى ملف.\n' +
+      '• <b>الأوامر:</b> /menu القائمة الرئيسية · /chat محادثة مباشرة · /search بحث أو فتح موقع · /select تحديد وتحويل النصوص · /ocr استخراج نص · /translated أولوية المترجم · /privacy الخصوصية والوسيط.';
 
     const sendMainMenu = async (ctx: Context) => {
       const isPrivate = ctx.chat?.type === 'private';
@@ -1143,6 +1305,22 @@ class TelegramBotManager {
 
     bot.command(['start', 'menu', 'help'], async (ctx) => {
       await sendMainMenu(ctx);
+    });
+
+    bot.command('chat', async (ctx) => {
+      const isPrivate = ctx.chat.type === 'private';
+      if (isPrivate) {
+        await this.ensureChatMenuButton(bot, ctx.chat.id);
+      }
+      const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
+      const arg = (ctx.match || '').trim();
+      docSessions.stopSelection(userKey);
+      aiChat.start(userKey);
+      if (arg) {
+        await this.handleDirectChatMessage(ctx, userKey, arg);
+      } else {
+        await this.sendDirectChatIntro(ctx, ctx.chat.id, userKey);
+      }
     });
 
     bot.command('ocr', async (ctx) => {
@@ -1194,6 +1372,7 @@ class TelegramBotManager {
         await this.ensureChatMenuButton(bot, ctx.chat.id);
       }
       const userKey = docSessions.makeUserKey(ctx.chat.id, ctx.from?.id);
+      aiChat.stop(userKey);
       docSessions.startSelection(userKey);
       if (isPrivate) {
         await ctx.reply('تم تفعيل أزرار التحكم أسفل المحادثة.', {
@@ -1251,6 +1430,22 @@ class TelegramBotManager {
         return;
       }
 
+      if (
+        normalizedText === normalizeButtonText(BTN_DIRECT_CHAT) ||
+        normalizedText === BTN_DIRECT_CHAT_LEGACY
+      ) {
+        await this.sendDirectChatIntro(ctx, ctx.chat.id, userKey);
+        return;
+      }
+
+      if (normalizedText === 'إغلاق المحادثة') {
+        aiChat.stop(userKey);
+        await ctx.reply('تم إغلاق المحادثة المباشرة والعودة للوضع العادي (البحث وفتح المواقع).', {
+          reply_markup: this.buildMainMenuKeyboard(),
+        });
+        return;
+      }
+
       if (normalizedText === normalizeButtonText(BTN_OCR_HELP) || normalizedText === 'استخراج نص صورة/PDF') {
         await sendOcrGuide(ctx);
         return;
@@ -1260,6 +1455,7 @@ class TelegramBotManager {
         normalizedText === normalizeButtonText(BTN_START_SELECT) ||
         normalizedText === BTN_START_SELECT_LEGACY
       ) {
+        aiChat.stop(userKey);
         docSessions.startSelection(userKey);
         await this.sendFreshSelectionMessage(ctx, ctx.chat.id, userKey);
         return;
@@ -1271,6 +1467,7 @@ class TelegramBotManager {
       ) {
         const selected = docSessions.getSelectedEntries(userKey);
         if (selected.length === 0) {
+          aiChat.stop(userKey);
           docSessions.startSelection(userKey);
           await this.sendFreshSelectionMessage(
             ctx,
@@ -1289,6 +1486,12 @@ class TelegramBotManager {
         return;
       }
 
+      // Direct AI chat mode: answers any question and creates/exports files on request
+      if (aiChat.isActive(userKey)) {
+        await this.handleDirectChatMessage(ctx, userKey, rawText);
+        return;
+      }
+
       // While selection mode is active, capture every sent or forwarded text straight into the basket
       if (docSessions.isSelecting(userKey)) {
         const saved = docSessions.rememberRecentText(userKey, rawText);
@@ -1303,6 +1506,9 @@ class TelegramBotManager {
         );
         return;
       }
+
+      // Always keep a bounded copy of incoming text snippets so "copy all texts in bot to file" works cleanly
+      docSessions.rememberRecentText(userKey, rawText);
 
       const isPrivate = ctx.chat.type === 'private';
       const preferTranslated = this.getPreferTranslated(ctx.from?.id);
@@ -1437,6 +1643,54 @@ class TelegramBotManager {
 
       const userKey = docSessions.makeUserKey(msg.chat.id, ctx.from?.id);
 
+      // Direct AI chat controls: chat|...
+      if (action === 'chat') {
+        const sub = parts[1];
+        if (sub === 'start') {
+          await this.sendDirectChatIntro(ctx, msg.chat.id, userKey);
+          return;
+        }
+        if (sub === 'stop') {
+          aiChat.stop(userKey);
+          await ctx.reply('تم إغلاق المحادثة المباشرة والعودة للوضع العادي (البحث وفتح المواقع).', {
+            reply_markup: this.buildMainMenuKeyboard(),
+          });
+          return;
+        }
+        if (sub === 'clear') {
+          aiChat.clear(userKey);
+          aiChat.start(userKey);
+          await ctx.reply('تم مسح سجل المحادثة المباشرة. اكتب سؤالك الجديد الآن.', {
+            reply_markup: this.buildChatControlKeyboard(),
+          });
+          return;
+        }
+        if (sub === 'export') {
+          const count = docSessions.getAllCapturedBlocks(userKey).length || aiChat.getHistory(userKey).length;
+          await ctx.reply(
+            count > 0
+              ? `<b>📥 تصدير كل النصوص (${count} عنصر)</b>\nاختر صيغة الملف المطلوب:`
+              : '<b>📥 تصدير كل النصوص</b>\nلا توجد نصوص محفوظة بعد — أعد توجيه أو الصق النصوص هنا ثم اختر الصيغة:',
+            {
+              parse_mode: 'HTML',
+              reply_markup: this.buildChatExportFormatKeyboard(),
+            }
+          );
+          return;
+        }
+        if (sub === 'exfmt') {
+          const rawFmt = parts[2];
+          const fmt: ChatFileFormat = rawFmt === 'pdf' || rawFmt === 'txt' ? rawFmt : 'docx';
+          try {
+            await this.exportAllCapturedTextsToFile(ctx, msg.chat.id, userKey, fmt);
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : 'تعذر تصدير النصوص إلى ملف حالياً.';
+            await ctx.reply(errMsg, { reply_markup: this.buildChatControlKeyboard() });
+          }
+          return;
+        }
+      }
+
       // Main menu shortcut actions: cmd|...
       if (action === 'cmd') {
         const subCmd = parts[1];
@@ -1461,6 +1715,7 @@ class TelegramBotManager {
           return;
         }
         if (subCmd === 'pdf' || subCmd === 'word') {
+          aiChat.stop(userKey);
           docSessions.startSelection(userKey);
           const hint =
             subCmd === 'pdf'
@@ -1489,11 +1744,13 @@ class TelegramBotManager {
       if (action === 'ds') {
         const sub = parts[1];
         if (sub === 'new') {
+          aiChat.stop(userKey);
           docSessions.startSelection(userKey);
           await this.sendFreshSelectionMessage(ctx, msg.chat.id, userKey);
           return;
         }
         if (sub === 'start') {
+          aiChat.stop(userKey);
           docSessions.startSelection(userKey);
           const payload = this.buildDocSelectionPayload(userKey, 0);
           await this.safeEditHtml(ctx, msg.chat.id, msg.message_id, payload.text, payload.keyboard);

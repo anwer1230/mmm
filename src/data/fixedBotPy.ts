@@ -1162,6 +1162,7 @@ async def open_and_extract_url(status_msg, url: str, is_private: bool, parent_ba
 
 def _build_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 محادثة مباشرة مع البوت", callback_data="chat|start")],
         [InlineKeyboardButton("🔎 بحث عن فيديو / فتح موقع", callback_data="cmd|search")],
         [InlineKeyboardButton("🖼️ استخراج نص من صورة أو PDF", callback_data="cmd|ocr")],
         [
@@ -1169,6 +1170,186 @@ def _build_main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🛡️ الخصوصية والوسيط", callback_data="cmd|privacy"),
         ],
     ])
+
+
+def _build_chat_control_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 تصدير كل النصوص ملف", callback_data="chat|export")],
+        [
+            InlineKeyboardButton("🗑️ مسح المحادثة", callback_data="chat|clear"),
+            InlineKeyboardButton("❌ إغلاق المحادثة", callback_data="chat|stop"),
+        ],
+        [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cmd|menu")],
+    ])
+
+
+def _remember_chat_snippet(context: ContextTypes.DEFAULT_TYPE, label: str, text: str):
+    clean = (text or "").strip()
+    if not clean:
+        return
+    bucket = context.user_data.setdefault("captured_texts", [])
+    if not any(item.get("text") == clean for item in bucket):
+        bucket.append({"label": label[:48], "text": clean[:50000]})
+        if len(bucket) > 50:
+            del bucket[:-50]
+
+
+def _call_direct_chat_gemini(user_text: str, history: list, captured: list) -> dict:
+    import json as _json
+    if not GEMINI_API_KEY or "MY_GEMINI" in GEMINI_API_KEY:
+        raise ValueError("خدمة المحادثة المباشرة غير مفعّلة لأن GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+    history_txt = "\n".join(
+        f"{'المستخدم' if m['role'] == 'user' else 'المساعد'}: {m['text'][:1200]}"
+        for m in history[-20:]
+    )
+    snippets_txt = "\n".join(
+        f"[{i+1}] {s.get('label', 'نص')}: {s.get('text', '')[:1500]}"
+        for i, s in enumerate(captured[-15:])
+    )
+    full_input = (
+        (f"[سجل المحادثة السابقة]:\n{history_txt}\n\n" if history_txt else "")
+        + f"[رسالة المستخدم الحالية]:\n{user_text[:12000]}\n\n"
+        + (f"[النصوص الملتقطة في جلسة المستخدم ({len(captured)})]:\n{snippets_txt}" if captured else "[لا توجد نصوص ملتقطة بعد]")
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "reply": {"type": "string"},
+            "action": {"type": "string", "enum": ["reply", "create_file", "copy_bot_texts_to_file"]},
+            "copy_format": {"type": "string", "enum": ["txt", "md", "csv", "json", "html"]},
+            "file": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "format": {"type": "string", "enum": ["txt", "md", "csv", "json", "html"]},
+                    "filename": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["title", "format", "filename", "content"],
+            },
+        },
+        "required": ["reply", "action"],
+    }
+    payload = {
+        "model": "gemini-helium",
+        "system_instruction": (
+            "أنت المساعد المباشر داخل بوت أنور ميديا. أجب بدقة ووضوح على أي سؤال. "
+            "إذا طلب المستخدم إنشاء ملف فأعد action='create_file' مع كائن file كامل. "
+            "إذا طلب نسخ كل نصوص البوت أو المحادثة في ملف فأعد action='copy_bot_texts_to_file'. "
+            "لا تدّعِ القدرة على قراءة رسائل قديمة من بوت آخر دون إعادة توجيهها هنا."
+        ),
+        "input": full_input,
+        "store": False,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": schema,
+        },
+    }
+    resp = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY, "User-Agent": "aistudio-build"},
+        json=payload,
+        timeout=90,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"تعذر الحصول على رد من المحادثة المباشرة (HTTP {resp.status_code}).")
+    data = resp.json()
+    raw = (data.get("output_text") or "").strip()
+    if not raw:
+        raise RuntimeError("لم يُعد النموذج أي رد.")
+    try:
+        return _json.loads(raw)
+    except Exception:
+        return {"reply": raw, "action": "reply"}
+
+
+async def _send_chat_export_file(message, context: ContextTypes.DEFAULT_TYPE, fmt: str = "txt"):
+    import io as _io
+    bucket = context.user_data.get("captured_texts") or []
+    if not bucket:
+        history = context.user_data.get("chat_history") or []
+        bucket = [
+            {"label": "رسالة المستخدم" if m["role"] == "user" else "رد البوت", "text": m["text"]}
+            for m in history if m.get("text")
+        ]
+    if not bucket:
+        await message.reply_text(
+            "لا توجد نصوص ملتقطة في هذه الجلسة بعد. أعد توجيه (Forward) أو الصق النصوص هنا ثم اضغط «تصدير كل النصوص ملف».",
+            reply_markup=_build_chat_control_keyboard(),
+        )
+        return
+    safe_fmt = fmt if fmt in ("txt", "md", "csv", "json", "html") else "txt"
+    joined = "\n\n".join(f"=== {i+1}. {it.get('label', 'نص')} ===\n{it.get('text', '')}" for i, it in enumerate(bucket))
+    buf = _io.BytesIO(joined.encode("utf-8"))
+    buf.name = f"bot_texts.{safe_fmt}"
+    await message.reply_document(
+        document=buf,
+        caption=f"تم تصدير كل النصوص ({len(bucket)} نص).",
+        reply_markup=_build_chat_control_keyboard(),
+    )
+
+
+async def _send_direct_chat_intro(message, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["direct_chat"] = True
+    count = len(context.user_data.get("captured_texts") or [])
+    await message.reply_text(
+        "<b>💬 محادثة مباشرة مع البوت</b>\n\n"
+        "المحادثة المباشرة مفعّلة الآن — اسأل أي سؤال، أو اطلب إنشاء ملف، أو اطلب «انسخ كل النصوص في البوت وسويها ملف».\n"
+        f"عدد النصوص الملتقطة في الجلسة حالياً: <b>{count}</b>\n"
+        "للنصوص من محادثة قديمة أو بوت آخر، أعد توجيهها هنا وسأضمّها كلها في الملف.",
+        parse_mode="HTML",
+        reply_markup=_build_chat_control_keyboard(),
+    )
+
+
+async def chat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["direct_chat"] = True
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg:
+        await _handle_direct_chat_text(update, context, arg)
+    else:
+        await _send_direct_chat_intro(update.message, context)
+
+
+async def _handle_direct_chat_text(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str):
+    import io as _io
+    _remember_chat_snippet(context, "رسالة المستخدم", raw_text)
+    history = context.user_data.setdefault("chat_history", [])
+    captured = context.user_data.get("captured_texts") or []
+    try:
+        res = await asyncio.to_thread(_call_direct_chat_gemini, raw_text, history, captured)
+    except Exception as err:
+        await update.message.reply_text(str(err), reply_markup=_build_chat_control_keyboard())
+        return
+
+    reply = str(res.get("reply") or "تم تنفيذ طلبك.").strip()
+    history.append({"role": "user", "text": raw_text})
+    history.append({"role": "assistant", "text": reply})
+    if len(history) > 32:
+        del history[:-32]
+
+    for chunk in _split_telegram_text(reply)[:15]:
+        await update.message.reply_text(chunk, reply_markup=_build_chat_control_keyboard())
+
+    action = res.get("action")
+    if action == "copy_bot_texts_to_file":
+        await _send_chat_export_file(update.message, context, str(res.get("copy_format") or "txt"))
+    elif action == "create_file" and isinstance(res.get("file"), dict):
+        fobj = res["file"]
+        fmt = str(fobj.get("format") or "txt").lower().strip(".")
+        if fmt not in ("txt", "md", "csv", "json", "html"):
+            fmt = "txt"
+        content = str(fobj.get("content") or "")
+        safe_title = re.sub(r'[/\\:*?"<>|\x00-\x1f]', " ", str(fobj.get("title") or "document")).strip()[:40] or "document"
+        buf = _io.BytesIO(content.encode("utf-8"))
+        buf.name = f"{safe_title}.{fmt}"
+        _remember_chat_snippet(context, safe_title, content)
+        await update.message.reply_document(
+            document=buf,
+            caption=f"تم إنشاء الملف: {safe_title} ({fmt.upper()})",
+            reply_markup=_build_chat_control_keyboard(),
+        )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1240,6 +1421,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw_text:
         return
 
+    if context.user_data.get("direct_chat"):
+        await _handle_direct_chat_text(update, context, raw_text)
+        return
+
+    _remember_chat_snippet(context, "رسالة", raw_text)
     is_private = update.effective_chat.type == "private"
     prefer_trans = context.user_data.get("prefer_translated", True)
 
@@ -1311,6 +1497,30 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = query.data.split("|")
     action = parts[0]
     is_private = update.effective_chat.type == "private"
+
+    if action == "chat":
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "start":
+            await _send_direct_chat_intro(query.message, context)
+            return
+        if sub == "stop":
+            context.user_data["direct_chat"] = False
+            await query.message.reply_text(
+                "تم إغلاق المحادثة المباشرة والعودة للوضع العادي.",
+                reply_markup=_build_main_menu_keyboard(),
+            )
+            return
+        if sub == "clear":
+            context.user_data["chat_history"] = []
+            context.user_data["direct_chat"] = True
+            await query.message.reply_text(
+                "تم مسح سجل المحادثة. اكتب سؤالك الجديد الآن.",
+                reply_markup=_build_chat_control_keyboard(),
+            )
+            return
+        if sub == "export":
+            await _send_chat_export_file(query.message, context, "txt")
+            return
 
     if action == "cmd":
         sub = parts[1] if len(parts) > 1 else ""
@@ -1654,6 +1864,7 @@ async def _register_commands(application: Application):
     )
     commands = [
         BotCommand("menu", "🏠 القائمة الرئيسية وأزرار التحكم"),
+        BotCommand("chat", "💬 محادثة مباشرة مع البوت وإنشاء ملفات"),
         BotCommand("search", "🔎 بحث عن فيديو أو فتح رابط موقع"),
         BotCommand("ocr", "🖼️ استخراج نص كامل من صورة أو PDF"),
         BotCommand("translated", "🌐 أولوية النسخ المترجمة في البحث"),
@@ -1681,10 +1892,11 @@ async def _register_commands(application: Application):
         pass
     try:
         await application.bot.set_my_short_description(
-            "بحث وتحميل فيديو من كل المواقع، استخراج النص من الصور وPDF، مع وضع الخصوصية."
+            "بحث وتحميل فيديو، محادثة مباشرة ذكية تنشئ ملفات، استخراج نص صور/PDF، مع وضع الخصوصية."
         )
         await application.bot.set_my_description(
             "مرحباً بك في أنور ميديا — المتصفح ومحمل الفيديو الشامل.\n"
+            "• محادثة مباشرة ذكية تجيب عن أي سؤال وتنشئ ملفات\n"
             "• البحث في جميع المواقع مع أولوية النسخ المترجمة\n"
             "• فتح أي رابط موقع واستخراج فيديوهاته\n"
             "• استخراج النص الكامل من الصور وملفات PDF\n\n"
@@ -1700,6 +1912,7 @@ def main():
     threading.Thread(target=run_web, daemon=True).start()
     application = Application.builder().token(BOT_TOKEN).post_init(_register_commands).build()
     application.add_handler(CommandHandler(["start", "menu", "help"], start))
+    application.add_handler(CommandHandler("chat", chat_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
     application.add_handler(CommandHandler("ocr", ocr_cmd))
     application.add_handler(CommandHandler("translated", toggle_translated_cmd))
